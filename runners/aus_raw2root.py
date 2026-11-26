@@ -59,8 +59,9 @@ TRIGGER_CH = 0
 
 
 # ----------------------------------------------------------------------------- reading
-def read_dat(path, nevent=0, record_length=0):
-    """Return raw ADC waveforms (n_events, record_length) as uint16 (WaveDump binary)."""
+def read_dat(path, nevent=0, record_length=0, lazy=False):
+    """Return raw ADC waveforms (n_events, record_length) as uint16 (WaveDump binary).
+    lazy=True: a read-only memmap view (nothing loaded; slice it chunk by chunk)."""
     path = Path(path)
     size = path.stat().st_size
     with path.open("rb") as fi:
@@ -77,14 +78,14 @@ def read_dat(path, nevent=0, record_length=0):
         dtype = np.dtype([("hdr", "<u4", (HEADER_WORDS,)), ("wf", "<u2", (rl,))])
         mm = np.memmap(path, dtype=dtype, mode="r", shape=(n_all,))
         n = n_all if nevent <= 0 else min(nevent, n_all)
-        return np.asarray(mm["wf"][:n]), rl, n_all
+        return (mm["wf"][:n] if lazy else np.asarray(mm["wf"][:n])), rl, n_all
     if not record_length:
         raise ValueError("{}: no WaveDump header; give --record-length".format(path))
     rl = int(record_length)
     n_all = size // (2 * rl)
     mm = np.memmap(path, dtype="<u2", mode="r", shape=(n_all, rl))
     n = n_all if nevent <= 0 else min(nevent, n_all)
-    return np.asarray(mm[:n]), rl, n_all
+    return (mm[:n] if lazy else np.asarray(mm[:n])), rl, n_all
 
 
 def find_channels(input_dir):
@@ -106,12 +107,15 @@ def pedestal_window(ch, rl, ped_first=40, ped_last=30):
 
 def process_channel(raw, ch, nsigma=2.2, nconsec=1, ped_first=40, ped_last=30,
                     win_pre=10, win_post=50, vpp=2.0, bits=14, dt_ns=2.0, impedance=50.0, thr_mv=None,
-                    edge="first"):
+                    edge="first", nohit_ps=None):
     """Return dict of per-event arrays for one channel (+ the corrected waveform).
     thr_mv: fixed threshold in mV above the baseline instead of nsigma * sigma (e.g. 1.5).
     edge  : "first" = first threshold crossing in the search range
             "max"   = rising edge of the LARGEST pulse: events whose maximum is above the threshold,
-                      PulseStart = first sample above the threshold going back from the maximum"""
+                      PulseStart = first sample above the threshold going back from the maximum
+    nohit_ps: events without a threshold crossing get the charge window [nohit_ps - pre, nohit_ps + post)
+            (PulseStart stays NaN, HasPulse = 0) -> pedestal events keep a charge with a fixed threshold.
+            None: no window, charge NaN (previous behaviour)."""
     n, rl = raw.shape
     mv_per_adc = vpp * 1000.0 / float(2 ** bits)
     pol = POLARITY.get(ch, +1)
@@ -159,14 +163,16 @@ def process_channel(raw, ch, nsigma=2.2, nconsec=1, ped_first=40, ped_last=30,
 
     # windows [ps - pre, ps + post) clipped to the record
     idx = np.arange(rl)[None, :]
-    lo = np.where(has, np.clip(first - win_pre, 0, rl), 0)[:, None]
-    hi = np.where(has, np.clip(first + win_post, 0, rl), 0)[:, None]
+    anchor = first if nohit_ps is None else np.where(has, first, int(nohit_ps))
+    inw = has if nohit_ps is None else np.ones(n, dtype=bool)
+    lo = np.where(inw, np.clip(anchor - win_pre, 0, rl), 0)[:, None]
+    hi = np.where(inw, np.clip(anchor + win_post, 0, rl), 0)[:, None]
     inwin = (idx >= lo) & (idx < hi)
     vm = np.where(inwin, v, -np.inf)
     ploc = np.argmax(vm, axis=1).astype(np.float64)
     pheight = vm[np.arange(n), ploc.astype(int)]
     charge = (np.where(inwin, v, 0.0).sum(axis=1)) * dt_ns / impedance   # mV*ns/Ohm = pC
-    nan = ~has
+    nan = ~inw
     ploc[nan] = np.nan
     pheight = np.where(nan, np.nan, pheight)
     charge = np.where(nan, np.nan, charge)
@@ -181,8 +187,9 @@ def process_channel(raw, ch, nsigma=2.2, nconsec=1, ped_first=40, ped_last=30,
         "BaselineMV": base * mv_per_adc,        # mV (raw scale, before subtraction)
         "BaselineStdDev": sd_mv,                # mV
         "Threshold": thr,                       # mV above baseline
-        "WindowStart": np.where(has, lo[:, 0], np.nan).astype(np.float64),
-        "WindowStop": np.where(has, hi[:, 0], np.nan).astype(np.float64),
+        "WindowStart": np.where(inw, lo[:, 0], np.nan).astype(np.float64),
+        "WindowStop": np.where(inw, hi[:, 0], np.nan).astype(np.float64),
+        "HasPulse": has.astype(np.float64),
     }
     meta = {"pedestal": (p0, p1), "search": (s0, s1), "polarity": pol, "mv_per_adc": mv_per_adc}
     return out, v, meta

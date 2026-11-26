@@ -1,0 +1,285 @@
+#!/usr/bin/env python3
+"""
+AUS study: FIXED pulse-start threshold for the charge window + charge fit with N_BS / N_SPE <= 0.1.
+
+  python3 runners/aus_vthr_study.py \\
+      --input-dir /disk03/hk04/precalib/production/aus/caendigi/scan_20261108_235816/EM5370-B/wavesave_theta0_phi0 \\
+      --out work9
+
+For every threshold V in --vthr (default 1.0, 1.2, ..., 3.0 mV) and ALL events (--nevent 0):
+  raw2root   PMT channel: PulseStart = rising edge of the largest pulse above V mV (--edge max) or the first
+             crossing (--edge first); charge = sum V in [PS - 10, PS + 50) x 2 ns / 50 Ohm.
+             Events without a crossing (pedestal): same window at the median PulseStart of the events with a
+             pulse (--nohit-ps, determined once at the largest V) -> PulseCharge kept, HasPulse = 0.
+             Trigger (ch0) and SiPM (ch1): as before (NSIGMA x baseline sigma).
+             -> <out>/root/vthr<V>mV/output_<point>.root   (same branches as aus_raw2root.py)
+  charge     uap/fit/aus_charge_bslim.py: 1 pedestal -> 2 SPE (2PE position fixed) -> 3 2PE amplitude
+             -> 4 backscatter with N_BS / N_SPE <= --bs-max (0.1)
+             -> <out>/charge/vthr<V>mV_steps.png, vthr<V>mV.png
+  timing     delta t = PulseStartInterp(PMT) - PulseStartInterp(trigger), events with a pulse
+             -> <out>/timing/delta_t_all.png (+ runners/aus_root2csv.py --kind timing per V unless --no-emg:
+                <out>/timing/vthr<V>mV/csv/aus_results.csv, figures/)
+  summary    <out>/vthr_summary.csv and <out>/summary/*.png  (gain, SPE sigma, resolution, N_BS/N_SPE,
+             N_2PE/N_SPE vs Poisson, occupancy, P/V, chi2/ndf, pulse fraction, delta t peak / FWHM, TTS)
+"""
+import argparse
+import logging
+import re
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import numpy as np
+
+HERE = Path(__file__).resolve().parent
+sys.path.insert(0, str(HERE.parent))
+sys.path.insert(0, str(HERE))
+import aus_raw2root as r2r  # noqa: E402
+from uap.fit import aus_charge_bslim as bsl  # noqa: E402
+
+logging.basicConfig(level=logging.INFO, format="[%(asctime)s][vthr][%(levelname)s] %(message)s")
+log = logging.getLogger("vthr")
+DT_NS = 2.0
+
+
+def vtag(v):
+    return "vthr{:.1f}mV".format(v)
+
+
+def pmt_channel(input_dir, chans, given):
+    if given:
+        return int(given)
+    wd = Path(input_dir)
+    pt = wd.name.replace("wavesave_", "")
+    scan_pmt = wd.parent
+    cfg = Path(str(scan_pmt).replace("/caendigi/", "/processed/").replace("/hkelec/", "/processed/")) / "configs" / \
+        "{}_raw2root.yaml".format(pt)
+    if cfg.exists():
+        m = re.search(r"^pmt_ch:\s*(\d+)", cfg.read_text(), re.M)
+        if m:
+            log.info("PMT channel %s from %s", m.group(1), cfg)
+            return int(m.group(1))
+    c = 5 if 5 in chans else 3
+    log.warning("PMT channel not given and no %s -> ch%d (give --pmt-ch)", cfg, c)
+    return c
+
+
+def stats_dt(dt):
+    dt = dt[np.isfinite(dt)]
+    if dt.size < 50:
+        return np.nan, np.nan
+    lo, hi = np.percentile(dt, [0.5, 99.5])
+    h, e = np.histogram(dt, bins=np.arange(lo, hi + 0.25, 0.25))
+    hs = np.convolve(h, np.ones(3) / 3, mode="same")
+    k = int(np.argmax(hs))
+    half = hs[k] / 2
+    l, r = k, k
+    while l > 0 and hs[l] > half:
+        l -= 1
+    while r < len(hs) - 1 and hs[r] > half:
+        r += 1
+    c = 0.5 * (e[1:] + e[:-1])
+    return float(c[k]), float(c[r] - c[l])
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    ap.add_argument("--input-dir", required=True, help=".../wavesave_thetaX_phiY")
+    ap.add_argument("--out", required=True, help="output directory (e.g. work9)")
+    ap.add_argument("--vthr", default="1.0,1.2,1.4,1.6,1.8,2.0,2.2,2.4,2.6,2.8,3.0", help="thresholds [mV]")
+    ap.add_argument("--nevent", type=int, default=0, help="events (0 = all)")
+    ap.add_argument("--pmt-ch", default=None, help="PMT channel (default: configs/<point>_raw2root.yaml, else 5/3)")
+    ap.add_argument("--serial", default=None, help="PMT serial (default: name of the PMT folder)")
+    ap.add_argument("--edge", choices=["max", "first"], default="max",
+                    help="max: rising edge of the largest pulse above V (default, as the vcut file); first: first crossing")
+    ap.add_argument("--nohit-ps", type=float, default=None, help="window position [samples] of events without a pulse "
+                    "(default: median PulseStart of the pulses at the largest V)")
+    ap.add_argument("--nsigma", type=float, default=2.2, help="trigger / SiPM PulseStart threshold (sigma)")
+    ap.add_argument("--chunk", type=int, default=20000)
+    ap.add_argument("--xr", default="-1,6", help="charge fit range [pC]")
+    ap.add_argument("--bw", type=float, default=0.02, help="charge fit bin width [pC]")
+    ap.add_argument("--bs-max", type=float, default=0.1, help="N_BS / N_SPE upper limit")
+    ap.add_argument("--spe-gap", type=float, default=3.0, help="SPE start searched above ped + N sigma")
+    ap.add_argument("--spe-up", type=float, default=1.0, help="step 2 SPE fit up to mu1 + N s1")
+    ap.add_argument("--no-emg", action="store_true", help="no EMG timing fit (aus_root2csv.py --kind timing)")
+    ap.add_argument("--pmt-twin", type=float, default=100.0)
+    ap.add_argument("--reuse-root", action="store_true", help="use existing ROOT files in <out>/root/")
+    a = ap.parse_args()
+
+    import uproot
+    import pandas as pd
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+
+    vlist = [float(x) for x in a.vthr.replace(" ", "").split(",") if x]
+    wd = Path(a.input_dir)
+    point = wd.name.replace("wavesave_", "")
+    serial = a.serial or wd.parent.name
+    scan = wd.parent.parent.name
+    out = Path(a.out).resolve()
+    for d in ("root", "charge", "timing", "summary"):
+        (out / d).mkdir(parents=True, exist_ok=True)
+    xr = tuple(float(x) for x in a.xr.split(","))
+    chans = r2r.find_channels(wd)
+    pch = pmt_channel(wd, chans, a.pmt_ch)
+    log.info("%s / %s / %s  PMT ch%d  thresholds %s mV  events %s  -> %s", scan, serial, point, pch, vlist,
+             a.nevent or "all", out)
+
+    # ---------------------------------------------------------------- raw2root, every threshold
+    roots = {v: out / "root" / vtag(v) / "output_{}.root".format(point) for v in vlist}
+    if not (a.reuse_root and all(p.exists() for p in roots.values())):
+        t0 = time.time()
+        raw = {}
+        for ch, p in chans.items():
+            raw[ch], rl, n_all = r2r.read_dat(p, a.nevent, lazy=True)
+            log.info("ch%d: %s  %d events (file %d), record %d samples", ch, p.name, raw[ch].shape[0], n_all, rl)
+        n = min(x.shape[0] for x in raw.values())
+        chunks = range(0, n, a.chunk)
+
+        def run(ch, **kw):
+            parts = [r2r.process_channel(np.asarray(raw[ch][i:i + a.chunk]), ch, a.nsigma, **kw)[0] for i in chunks]
+            return {k: np.concatenate([q[k] for q in parts])[:n] for k in parts[0]}
+
+        other = {ch: run(ch) for ch in chans if ch != pch}       # trigger, SiPM, other PMT: as before
+        nohit = a.nohit_ps
+        if nohit is None:
+            d = r2r.process_channel(np.asarray(raw[pch][:a.chunk]), pch, a.nsigma, thr_mv=max(vlist), edge=a.edge)[0]
+            ps = d["PulseStart"][np.isfinite(d["PulseStart"])]
+            nohit = float(np.median(ps)) if ps.size else 100.0
+        log.info("events without a pulse: charge window at PulseStart = %.0f samples (%.0f ns)", nohit, nohit * DT_NS)
+        for v in vlist:
+            d = run(pch, thr_mv=v, edge=a.edge, nohit_ps=int(round(nohit)))
+            roots[v].parent.mkdir(parents=True, exist_ok=True)
+            with uproot.recreate(str(roots[v])) as f:
+                for ch, dd in sorted({**other, pch: d}.items()):
+                    dd = {k: np.asarray(x, dtype=np.float64) for k, x in dd.items()}
+                    t = f.mktree("Tree_CH{}".format(ch), {k: np.float64 for k in dd})
+                    t.extend(dd)
+            log.info("V = %.1f mV: pulse found in %.2f %% of the events -> %s  (%.0f s)", v,
+                     100 * np.mean(d["HasPulse"] > 0), roots[v], time.time() - t0)
+
+    # ---------------------------------------------------------------- charge fit + timing per threshold
+    rows, dts = [], {}
+    for v in vlist:
+        with uproot.open(str(roots[v])) as f:
+            tp = f["Tree_CH{}".format(pch)].arrays(["PulseCharge", "PulseStartInterp", "HasPulse"], library="np")
+            tt = f["Tree_CH0"].arrays(["PulseStartInterp"], library="np") if "Tree_CH0" in f else None
+        q = tp["PulseCharge"]
+        title = "{}  {}  {}  fixed threshold {:.1f} mV  ({} events)".format(serial, point, scan, v, q.size)
+        res, sp = bsl.fit_charge(q, xr=xr, bw=a.bw, spe_gap=a.spe_gap, spe_up=a.spe_up, bs_max=a.bs_max)
+        bsl.plot_steps(res, sp, title, out / "charge" / "{}_steps.png".format(vtag(v)))
+        bsl.plot_final(res, sp, title, out / "charge" / "{}.png".format(vtag(v)))
+        row = {"vthr_mV": v, "pulse_fraction": float(np.mean(tp["HasPulse"] > 0))}
+        row.update({k: res[k] for k in res if k not in ("steps", "xr")})
+        if tt is not None:
+            dt = (tp["PulseStartInterp"] - tt["PulseStartInterp"]) * DT_NS
+            dt = dt[np.isfinite(dt)]
+            dts[v] = dt
+            row["dt_peak_ns"], row["dt_fwhm_ns"] = stats_dt(dt)
+        if not a.no_emg:
+            tdir = out / "timing" / vtag(v)
+            cmd = [sys.executable, str(HERE / "aus_root2csv.py"), "--kind", "timing", "--root", str(roots[v]),
+                   "--serial", serial, "--pmt-ch", str(pch), "--pmt-twin", str(a.pmt_twin), "--out", str(tdir)]
+            tdir.mkdir(parents=True, exist_ok=True)
+            with open(tdir / "timing.log", "w") as lf:
+                rc = subprocess.call(cmd, stdout=lf, stderr=subprocess.STDOUT)
+            csv = tdir / "csv" / "aus_results.csv"
+            if rc == 0 and csv.exists():
+                t = pd.read_csv(csv).iloc[-1]
+                for c in ("mu", "mu_err", "FWHM_signal", "FWHM", "sig_yield", "sig_err", "late_fraction"):
+                    if c in t:
+                        row["emg_" + c] = t[c]
+            else:
+                log.warning("V = %.1f mV: EMG timing fit failed (see %s)", v, tdir / "timing.log")
+        rows.append(row)
+        log.info("V = %.1f mV: %s  gain %.3e  SPE %.3f pC  N_BS/N_SPE %.3f  N_2PE/N_SPE %.4f (Poisson %.4f)  P/V %.2f",
+                 v, res.get("status"), res.get("gain_pedestal_subtracted", np.nan), res.get("spe_mean", np.nan),
+                 res.get("bs_over_spe", np.nan), res.get("pe2_over_spe", np.nan),
+                 res.get("pe2_over_spe_poisson", np.nan), res.get("peak_to_valley", np.nan))
+
+    df = pd.DataFrame(rows)
+    df.insert(0, "point", point)
+    df.insert(0, "serial", serial)
+    df.insert(0, "scan", scan)
+    df.to_csv(out / "vthr_summary.csv", index=False)
+
+    # ---------------------------------------------------------------- summary plots
+    def vs(col, ylabel, stem, err=None, ref=None):
+        if col not in df.columns or not np.isfinite(df[col].astype(float)).any():
+            return
+        fig, ax = plt.subplots(figsize=(7.5, 4.8))
+        y = df[col].astype(float)
+        e = df[err].astype(float) if err and err in df.columns else None
+        ax.errorbar(df["vthr_mV"], y, yerr=e, fmt="o-", color="#2a78d6", ms=5, lw=1.5, capsize=2, label=ylabel)
+        if ref is not None and ref in df.columns:
+            ax.plot(df["vthr_mV"], df[ref].astype(float), "s--", color="#898781", ms=4, lw=1, label="Poisson: occupancy / 2")
+            ax.legend(fontsize=9)
+        if col == "bs_over_spe":
+            ax.axhline(a.bs_max, color="#c22a2a", ls=":", lw=1)
+        ax.set_xlabel("fixed PulseStart threshold (mV)")
+        ax.set_ylabel(ylabel)
+        ax.set_title("{}  {}  {}".format(serial, point, scan), fontsize=10)
+        ax.grid(True, color="#e1e0d9", lw=0.6)
+        fig.tight_layout()
+        fig.savefig(out / "summary" / "{}.png".format(stem), dpi=110)
+        plt.close(fig)
+
+    vs("gain_pedestal_subtracted", "gain (pedestal subtracted)", "gain", "gain_pedestal_subtracted_err")
+    vs("spe_mean", "SPE mean (pC)", "spe_mean", "spe_mean_err")
+    vs("spe_sigma", "SPE sigma (pC)", "spe_sigma", "spe_sigma_err")
+    vs("ped_mean", "pedestal mean (pC)", "ped_mean", "ped_mean_err")
+    vs("ped_sigma", "pedestal sigma (pC)", "ped_sigma", "ped_sigma_err")
+    vs("resolution", "SPE resolution sigma / (SPE - ped) (%)", "resolution")
+    vs("bs_over_spe", "N_BS / N_SPE", "bs_over_spe", "bs_over_spe_err")
+    vs("pe2_over_spe", "N_2PE / N_SPE", "pe2_over_spe", ref="pe2_over_spe_poisson")
+    vs("occupancy", "occupancy  -ln(N_ped / N)", "occupancy")
+    vs("peak_to_valley", "peak / valley", "peak_to_valley")
+    if "chi2" in df.columns:
+        df["chi2_ndf"] = df["chi2"] / df["ndf"]
+        vs("chi2_ndf", "chi2 / ndf (step 4)", "chi2_ndf")
+    vs("pulse_fraction", "fraction of events with a pulse", "pulse_fraction")
+    vs("dt_peak_ns", "delta t peak (ns)", "dt_peak")
+    vs("dt_fwhm_ns", "delta t FWHM, histogram (ns)", "dt_fwhm")
+    vs("emg_mu", "arrival time, EMG mu (ns)", "emg_mu", "emg_mu_err")
+    vs("emg_FWHM_signal", "TTS, FWHM of the prompt EMG (ns)", "emg_tts")
+    vs("emg_sig_yield", "prompt EMG yield", "emg_yield", "emg_sig_err")
+
+    if dts:
+        fig, ax = plt.subplots(figsize=(9, 5.5))
+        allv = np.concatenate(list(dts.values()))
+        lo, hi = np.percentile(allv, [0.5, 99.5]) if allv.size else (0, 1)
+        cmap = matplotlib.colormaps["viridis"]
+        for i, (v, dt) in enumerate(sorted(dts.items())):
+            ax.hist(dt, bins=np.arange(lo, hi + 0.5, 0.5), histtype="step", lw=1.2,
+                    color=cmap(i / max(len(dts) - 1, 1)), label="{:.1f} mV".format(v))
+        ax.set_yscale("log")
+        ax.set_xlabel("delta t = PulseStart(PMT) - PulseStart(trigger)  (ns)")
+        ax.set_ylabel("events / 0.5 ns")
+        ax.legend(fontsize=8, ncol=2)
+        ax.set_title("{}  {}  {}".format(serial, point, scan), fontsize=10)
+        ax.grid(True, color="#e1e0d9", lw=0.6)
+        fig.tight_layout()
+        fig.savefig(out / "timing" / "delta_t_all.png", dpi=110)
+        plt.close(fig)
+
+    # all final charge fits on one page
+    try:
+        from PIL import Image
+        ims = [Image.open(out / "charge" / "{}.png".format(vtag(v))) for v in vlist]
+        w, h = ims[0].size
+        nc = 4
+        nr = -(-len(ims) // nc)
+        sheet = Image.new("RGB", (w * nc, h * nr), "white")
+        for i, im in enumerate(ims):
+            sheet.paste(im.convert("RGB"), ((i % nc) * w, (i // nc) * h))
+        sheet.save(out / "charge" / "all_vthr.png")
+    except Exception as exc:
+        log.warning("all_vthr.png: %s", exc)
+    log.info("-> %s", out / "vthr_summary.csv")
+    print("VTHR_STUDY_DONE", out)
+
+
+if __name__ == "__main__":
+    main()
