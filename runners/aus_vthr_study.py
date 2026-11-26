@@ -17,6 +17,8 @@ For every threshold V in --vthr (default 1.0, 1.2, ..., 3.0 mV) and ALL events (
                                     -> 3 2PE amplitude -> 4 backscatter with N_BS / N_SPE <= --bs-max (0.1)
              --model bs3   (work10): uap/fit/aus_charge_bs3.py  1 pedestal -> 2 SPE + 2PE -> 3 three BS
                                     (SPE-ped, 2PE-SPE, 2PE-ped), N_s0/N_spe, N_2s/N_2pe, N_20/N_2pe <= --bs-max
+             --model emg   (work11): uap/fit/aus_charge_emg.py  ped / SPE / 2PE as EMG (positive tail),
+                                    1 pedestal -> 2 SPE + 2PE -> 3 BS SPE-ped (N_s0/N_spe <= --bs-max)
              -> <out>/charge/vthr<V>mV_steps.png, vthr<V>mV.png, all_vthr.png
   timing     delta t = PulseStartInterp(PMT) - PulseStartInterp(trigger), events with a pulse
              -> <out>/timing/delta_t_all.png (+ runners/aus_root2csv.py --kind timing per V unless --no-emg:
@@ -107,8 +109,9 @@ def main():
     ap.add_argument("--chunk", type=int, default=20000)
     ap.add_argument("--xr", default="-1,6", help="charge fit range [pC]")
     ap.add_argument("--bw", type=float, default=0.02, help="charge fit bin width [pC]")
-    ap.add_argument("--model", choices=["bslim", "bs3"], default="bslim",
-                    help="bslim: one BS, 4 steps (work9);  bs3: three BS components, 3 steps (work10)")
+    ap.add_argument("--model", choices=["bslim", "bs3", "emg"], default="bslim",
+                    help="bslim: one BS, 4 steps (work9);  bs3: three BS components, 3 steps (work10);  "
+                         "emg: EMG peaks (positive tails) + BS SPE-ped, 3 steps (work11)")
     ap.add_argument("--bs-max", type=float, default=0.1, help="upper limit of every N_BS / N_peak ratio")
     ap.add_argument("--spe-gap", type=float, default=3.0, help="SPE start searched above ped + N sigma")
     ap.add_argument("--spe-up", type=float, default=1.0, help="step 2 SPE fit up to mu1 + N s1")
@@ -367,6 +370,9 @@ def main():
     vs("spe_sigma", "SPE sigma (pC)", "spe_sigma", "spe_sigma_err")
     vs("ped_mean", "pedestal mean (pC)", "ped_mean", "ped_mean_err")
     vs("ped_sigma", "pedestal sigma (pC)", "ped_sigma", "ped_sigma_err")
+    vs("ped_tau", "pedestal EMG tau (pC)", "ped_tau", "ped_tau_err")
+    vs("spe_tau", "SPE EMG tau (pC)", "spe_tau", "spe_tau_err")
+    vs("spe_mu", "SPE EMG mu (Gaussian part) (pC)", "spe_mu", "spe_mu_err")
     vs("resolution", "SPE resolution sigma / (SPE - ped) (%)", "resolution")
     vs("bs_over_spe", "N_BS / N_SPE", "bs_over_spe", "bs_over_spe_err")
     vs("bs_s0_over_spe", "N_BS(SPE-ped) / N_SPE", "bs_s0_over_spe", "bs_s0_over_spe_err")
