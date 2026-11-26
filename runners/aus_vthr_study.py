@@ -21,6 +21,10 @@ For every threshold V in --vthr (default 1.0, 1.2, ..., 3.0 mV) and ALL events (
   timing     delta t = PulseStartInterp(PMT) - PulseStartInterp(trigger), events with a pulse
              -> <out>/timing/delta_t_all.png (+ runners/aus_root2csv.py --kind timing per V unless --no-emg:
                 CSV / logs in <out>/emg/vthr<V>mV/, its PNGs copied to <out>/timing/vthr<V>mV_<name>.png)
+  valley     events with --valley LO,HI pC (default 0.4,1.0): delta t (1D) and charge vs delta t (2D, colour =
+             events) -> <out>/summary/vthr<V>mV_valley_dt.png, vthr<V>mV_valley_dt2d.png, vthr<V>mV_dt2d_all.png,
+             valley_dt_all.png, valley_prompt_fraction.png, <out>/valley_summary.csv
+             (--valley-only: only these, with the existing ROOT files; no charge / EMG fit)
   Every PNG is directly in <out>/charge, <out>/timing, <out>/summary (no sub-folders).
   summary    <out>/vthr_summary.csv and <out>/summary/*.png  (gain, SPE sigma, resolution, N_BS/N_SPE,
              N_2PE/N_SPE vs Poisson, occupancy, P/V, chi2/ndf, pulse fraction, delta t peak / FWHM, TTS)
@@ -111,6 +115,9 @@ def main():
     ap.add_argument("--no-emg", action="store_true", help="no EMG timing fit (aus_root2csv.py --kind timing)")
     ap.add_argument("--pmt-twin", type=float, default=100.0)
     ap.add_argument("--reuse-root", action="store_true", help="use existing ROOT files in <out>/root/")
+    ap.add_argument("--valley", default="0.4,1.0", help="valley charge range LO,HI [pC] for the delta t plots")
+    ap.add_argument("--valley-only", action="store_true",
+                    help="only the valley delta t plots (existing ROOT files, no charge / EMG fit)")
     a = ap.parse_args()
 
     import uproot
@@ -136,6 +143,11 @@ def main():
 
     # ---------------------------------------------------------------- raw2root, every threshold
     roots = {v: out / "root" / vtag(v) / "output_{}.root".format(point) for v in vlist}
+    if a.valley_only:
+        a.reuse_root = True
+        missing = [str(p) for p in roots.values() if not p.exists()]
+        if missing:
+            sys.exit("--valley-only: ROOT file(s) missing: " + ", ".join(missing))
     if not (a.reuse_root and all(p.exists() for p in roots.values())):
         t0 = time.time()
         raw = {}
@@ -167,6 +179,108 @@ def main():
             log.info("V = %.1f mV: pulse found in %.2f %% of the events -> %s  (%.0f s)", v,
                      100 * np.mean(d["HasPulse"] > 0), roots[v], time.time() - t0)
 
+    # ---------------------------------------------------------------- valley events: delta t
+    vlo, vhi = (float(x) for x in a.valley.split(","))
+    vrows, vdts = [], {}
+
+    def valley_plots(v, q, dt, has):
+        """q, dt (ns, NaN without a pulse), has: per event"""
+        sel = (q >= vlo) & (q <= vhi)
+        dv = dt[sel & np.isfinite(dt)]
+        vdts[v] = dv
+        alld = dt[np.isfinite(dt)]
+        peak, fwhm = stats_dt(alld)
+        half = max(5.0, 1.5 * fwhm) if np.isfinite(fwhm) else 5.0
+        prompt = np.abs(dv - peak) <= half if np.isfinite(peak) else np.zeros(dv.size, bool)
+        r = dict(vthr_mV=v, valley_lo_pC=vlo, valley_hi_pC=vhi, valley_n=int(sel.sum()),
+                 valley_n_pulse=int(dv.size), valley_n_nopulse=int(np.sum(sel & ~(has > 0))),
+                 dt_peak_ns=peak, prompt_halfwidth_ns=half, valley_n_prompt=int(prompt.sum()),
+                 valley_prompt_fraction=float(prompt.mean()) if dv.size else np.nan)
+        vrows.append(r)
+        lo, hi = (np.percentile(alld, [0.2, 99.8]) if alld.size else (0.0, 1.0))
+        bins = np.arange(lo, hi + 1.0, 1.0)
+        tag = "{}  {}  {}  fixed {:.1f} mV".format(serial, point, scan, v)
+        # 1D
+        fig, ax = plt.subplots(figsize=(9, 5.5))
+        ax.hist(alld, bins=bins, histtype="step", color="#898781", lw=1.2,
+                weights=np.full(alld.size, dv.size / max(alld.size, 1)), label="all events with a pulse (scaled)")
+        ax.hist(dv, bins=bins, histtype="stepfilled", color="#2a78d6", alpha=0.55,
+                label="valley {:g}-{:g} pC  ({} with a pulse)".format(vlo, vhi, dv.size))
+        if np.isfinite(peak):
+            ax.axvspan(peak - half, peak + half, color="#1baa6b", alpha=0.12, lw=0,
+                       label="prompt window +-{:.1f} ns".format(half))
+        ax.set_yscale("log")
+        ax.set_xlabel("delta t = PulseStart(PMT) - PulseStart(trigger)  (ns)")
+        ax.set_ylabel("events / 1 ns")
+        ax.set_title(tag, fontsize=10)
+        ax.text(0.98, 0.97, "valley events {}\n  with a pulse {}\n  without a pulse {}\n  in the prompt window {:.1%}".format(
+            r["valley_n"], r["valley_n_pulse"], r["valley_n_nopulse"], r["valley_prompt_fraction"]),
+            transform=ax.transAxes, ha="right", va="top", fontsize=9)
+        ax.legend(loc="upper left", fontsize=8)
+        ax.grid(True, color="#e1e0d9", lw=0.6)
+        fig.tight_layout()
+        fig.savefig(out / "summary" / "{}_valley_dt.png".format(vtag(v)), dpi=110)
+        plt.close(fig)
+        # 2D: valley only, and the whole charge range
+        from matplotlib.colors import LogNorm
+        ok = np.isfinite(dt)
+        for stem, m, qr, qb in (("valley_dt2d", sel & ok, (vlo, vhi), 0.02), ("dt2d_all", ok, xr, 0.05)):
+            fig, ax = plt.subplots(figsize=(9, 6))
+            if m.sum():
+                h = ax.hist2d(dt[m], q[m], bins=[bins, np.arange(qr[0], qr[1] + qb, qb)], norm=LogNorm(), cmap="viridis")
+                fig.colorbar(h[3], ax=ax, label="events")
+            if stem == "dt2d_all":
+                for y in (vlo, vhi):
+                    ax.axhline(y, color="#c22a2a", ls="--", lw=1)
+            if np.isfinite(peak):
+                for x in (peak - half, peak + half):
+                    ax.axvline(x, color="#ffffff", ls=":", lw=1)
+            ax.set_xlabel("delta t  (ns)")
+            ax.set_ylabel("charge (pC)")
+            ax.set_title(tag + ("   valley {:g}-{:g} pC".format(vlo, vhi) if stem == "valley_dt2d" else
+                                "   all events with a pulse"), fontsize=10)
+            fig.tight_layout()
+            fig.savefig(out / "summary" / "{}_{}.png".format(vtag(v), stem), dpi=110)
+            plt.close(fig)
+
+    def valley_summary():
+        if not vrows:
+            return
+        vd = pd.DataFrame(vrows)
+        vd.insert(0, "point", point)
+        vd.insert(0, "serial", serial)
+        vd.insert(0, "scan", scan)
+        vd.to_csv(out / "valley_summary.csv", index=False)
+        fig, ax = plt.subplots(figsize=(7.5, 4.8))
+        ax.plot(vd["vthr_mV"], vd["valley_prompt_fraction"], "o-", color="#2a78d6", label="in the prompt window")
+        ax.plot(vd["vthr_mV"], vd["valley_n_nopulse"] / vd["valley_n"].clip(lower=1), "s--", color="#898781",
+                label="without a pulse (HasPulse = 0)")
+        ax.set_xlabel("fixed PulseStart threshold (mV)")
+        ax.set_ylabel("fraction of the valley events ({:g}-{:g} pC)".format(vlo, vhi))
+        ax.set_ylim(0, 1.05)
+        ax.legend(fontsize=9)
+        ax.grid(True, color="#e1e0d9", lw=0.6)
+        ax.set_title("{}  {}  {}".format(serial, point, scan), fontsize=10)
+        fig.tight_layout()
+        fig.savefig(out / "summary" / "valley_prompt_fraction.png", dpi=110)
+        plt.close(fig)
+        fig, ax = plt.subplots(figsize=(9, 5.5))
+        cmap = matplotlib.colormaps["viridis"]
+        alls = np.concatenate([x for x in vdts.values() if x.size]) if any(x.size for x in vdts.values()) else np.zeros(1)
+        lo, hi = np.percentile(alls, [0.2, 99.8])
+        for i, (v, d) in enumerate(sorted(vdts.items())):
+            ax.hist(d, bins=np.arange(lo, hi + 1.0, 1.0), histtype="step", lw=1.2,
+                    color=cmap(i / max(len(vdts) - 1, 1)), label="{:.1f} mV".format(v))
+        ax.set_yscale("log")
+        ax.set_xlabel("delta t  (ns)")
+        ax.set_ylabel("valley events / 1 ns")
+        ax.set_title("{}  {}  {}   valley {:g}-{:g} pC".format(serial, point, scan, vlo, vhi), fontsize=10)
+        ax.legend(fontsize=8, ncol=2)
+        ax.grid(True, color="#e1e0d9", lw=0.6)
+        fig.tight_layout()
+        fig.savefig(out / "summary" / "valley_dt_all.png", dpi=110)
+        plt.close(fig)
+
     # ---------------------------------------------------------------- charge fit + timing per threshold
     rows, dts = [], {}
     for v in vlist:
@@ -174,6 +288,13 @@ def main():
             tp = f["Tree_CH{}".format(pch)].arrays(["PulseCharge", "PulseStartInterp", "HasPulse"], library="np")
             tt = f["Tree_CH0"].arrays(["PulseStartInterp"], library="np") if "Tree_CH0" in f else None
         q = tp["PulseCharge"]
+        if tt is not None:
+            valley_plots(v, q, (tp["PulseStartInterp"] - tt["PulseStartInterp"]) * DT_NS, tp["HasPulse"])
+            log.info("V = %.1f mV: valley %g-%g pC  %d events, %d with a pulse, %.1f %% of them in the prompt window",
+                     v, vlo, vhi, vrows[-1]["valley_n"], vrows[-1]["valley_n_pulse"],
+                     100 * vrows[-1]["valley_prompt_fraction"])
+        if a.valley_only:
+            continue
         title = "{}  {}  {}  fixed threshold {:.1f} mV  ({} events, {})".format(serial, point, scan, v, q.size,
                                                                                   a.model)
         res, sp = bsl.fit_charge(q, xr=xr, bw=a.bw, spe_gap=a.spe_gap, spe_up=a.spe_up, bs_max=a.bs_max)
@@ -209,6 +330,11 @@ def main():
                  res.get("bs_over_spe", res.get("bs_s0_over_spe", np.nan)), res.get("pe2_over_spe", np.nan),
                  res.get("pe2_over_spe_poisson", np.nan), res.get("peak_to_valley", np.nan))
 
+    valley_summary()
+    if a.valley_only:
+        log.info("-> %s", out / "valley_summary.csv")
+        print("VTHR_STUDY_DONE", out)
+        return
     df = pd.DataFrame(rows)
     df.insert(0, "point", point)
     df.insert(0, "serial", serial)
