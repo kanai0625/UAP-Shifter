@@ -13,7 +13,7 @@ Points = <PMT>/thetaX_phiY.  Point number = order of the measurement (time of th
     ped_sigma_map_<PMT>.png       same for sigma
     ped_mu_vs_point_<PMT>.png     mu vs point number
     ped_sigma_vs_point_<PMT>.png  sigma vs point number
-<PMT>/allpoints/         every point in one image, 8 x 8 per page (_p2, _p3 ... above 64 points)
+<PMT>/allpoints/         every point, 4 x 4 per image (_p2, _p3 ... above 16 points)
     allpoints_charge_<PMT>.png       charge fit (thetaX_phiY/charge/figures, ..._log.png of step 4)
     allpoints_timing_<PMT>.png       timing fit of the PMT (thetaX_phiY/time/figures, not sipm*)
     allpoints_sipm_timing_<PMT>.png  timing fit of the SiPM (thetaX_phiY/time/figures/sipm*)
@@ -193,21 +193,27 @@ def pick(files, kind, pt):
     return (best or [f for f in files if not f.name.startswith("sipm")] or [None])[0]
 
 
-def montage(pts, kind, title, out_stem, ncol=8, nrow=8):
+CELL_IN = (4.8, 3.6)    # inch per point in the montage
+MONTAGE_DPI = 150       # -> 720 x 540 px per point
+
+
+def montage(pts, kind, title, out_stem, ncol=4, nrow=4):
     from PIL import Image
     sub = "charge" if kind == "charge" else "time"
     per = ncol * nrow
+    for old in Path(str(out_stem)).parent.glob(Path(str(out_stem)).name + "_p*.png"):
+        old.unlink()            # pages of an earlier run (other grid / fewer points)
     pages = [pts[i:i + per] for i in range(0, len(pts), per)] or [[]]
     made = []
     for ip, page in enumerate(pages, 1):
-        nr = max(1, min(nrow, -(-len(page) // ncol)))          # rows actually needed (53 points -> 7)
-        fig, axs = plt.subplots(nr, ncol, figsize=(ncol * 3.0, nr * 2.35 + 0.6), squeeze=False)
+        nr = max(1, min(nrow, -(-len(page) // ncol)))          # rows actually needed (5 points -> 2)
+        fig, axs = plt.subplots(nr, ncol, figsize=(ncol * CELL_IN[0], nr * CELL_IN[1] + 0.6), squeeze=False)
         for ax in axs.flat:
             ax.axis("off")
         n_ok = 0
         for ax, p in zip(axs.flat, page):
             f = pick((p["dir"] / sub / "figures").rglob("*.png"), kind, p["name"])
-            ax.set_title(label(p), fontsize=8, color="#0b0b0b", pad=2)
+            ax.set_title(label(p), fontsize=11, color="#0b0b0b", pad=2)
             if f is None:
                 ax.text(0.5, 0.5, "no plot", ha="center", va="center", color="#898781", fontsize=9,
                         transform=ax.transAxes)
@@ -216,16 +222,17 @@ def montage(pts, kind, title, out_stem, ncol=8, nrow=8):
                 im = Image.open(f).convert("RGB")
                 if im.width > 2.2 * im.height:       # old timing PNGs with a FWHM arrow far outside the plot
                     im = im.crop((0, 0, int(1.9 * im.height), im.height))
-                im.thumbnail((560, 420))
+                im.thumbnail((int(CELL_IN[0] * MONTAGE_DPI * 1.3), int(CELL_IN[1] * MONTAGE_DPI * 1.3)),
+                             Image.LANCZOS)
                 ax.imshow(np.asarray(im))
                 n_ok += 1
             except Exception as exc:
                 log.warning("cannot read %s: %s", f, exc)
         fig.suptitle("{}   ({} of {} points{})".format(title, n_ok, len(page),
-                     "" if len(pages) == 1 else ", page {}/{}".format(ip, len(pages))), fontsize=15)
-        fig.tight_layout(rect=(0, 0, 1, 0.985), h_pad=0.4, w_pad=0.2)
+                     "" if len(pages) == 1 else ", page {}/{}".format(ip, len(pages))), fontsize=16)
+        fig.tight_layout(rect=(0, 0, 1, 1 - 0.5 / (nr * CELL_IN[1] + 0.6)), h_pad=1.5, w_pad=0.5)
         o = Path("{}{}.png".format(out_stem, "" if ip == 1 else "_p{}".format(ip)))
-        fig.savefig(o, dpi=100)
+        fig.savefig(o, dpi=MONTAGE_DPI)
         plt.close(fig)
         made.append(o)
     log.info("montage %s -> %s", kind, ", ".join(m.name for m in made))
@@ -237,7 +244,7 @@ def main():
     ap.add_argument("serial")
     ap.add_argument("--raw-base", default="/disk03/hk04/precalib/production/aus",
                     help="raw data: <raw-base>/<elec>/scan_.../<PMT>/wavesave_thetaX_phiY (measurement order)")
-    ap.add_argument("--grid", default="8x8", help="montage columns x rows (default 8x8)")
+    ap.add_argument("--grid", default="4x4", help="montage columns x rows per image (default 4x4)")
     a = ap.parse_args()
     pmt_dir, serial = Path(a.pmt_dir).resolve(), a.serial
     ncol, nrow = (int(x) for x in a.grid.lower().split("x"))

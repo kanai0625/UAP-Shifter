@@ -31,7 +31,7 @@
 #       + runners/aus_pmt_summary.py (same PMT):
 #         <PMT>/pedfit/     pedestal of the charge fit: ped_<PMT>.csv (point, theta, phi, mu, sigma),
 #                           distributions, mu / sigma maps, mu / sigma vs point (measurement order)
-#         <PMT>/allpoints/  charge fit, timing fit (PMT) and timing fit (SiPM) of every point, 8 x 8 in one image
+#         <PMT>/allpoints/  charge fit, timing fit (PMT) and timing fit (SiPM) of every point, 4 x 4 per image (_p2 ...)
 #    5. waveform 2D plots (time vs signal, all events) for every submitted point
 #       (raw waveN.dat, no need to wait for the job), at most WF_PER_CYCLE per cycle
 #         <PMT>/waveformdist/thetaX_phiY_chN.png      (runners/AUSwaveform-2Dplot.py)
@@ -44,7 +44,8 @@
 #         WEB_BASE/scan_.../<PMT>/charge/ped/    pedfit/*.png + ped_<PMT>.csv
 #         WEB_BASE/scan_.../<PMT>/allpoints/     allpoints_{charge,timing,sipm_timing}_<PMT>.png
 #       (file names unchanged; WEB_BASE = /home/hkpd/public_html/precalib/aus_daily_check)
-#    7. every day at REPORT_TIME (09:30): daily report of the night (scans started yesterday 09:30 .. today 09:30)
+#    7. every day at REPORT_TIME (09:30): daily report of yesterday (scans started yesterday 00:00 .. 24:00)
+#         only scan / PMTs whose analysis is finished; the others are listed and go into a later report
 #         runners/aus_daily_report.py -> REPORT_DIR/AUS_daily_report_YYYYMMDD.pdf (YYYYMMDD = yesterday)
 #         + copy to WEB_BASE/daily_report/        (command "report [YYYYMMDD]" = make it now)
 #  Analysed points are remembered (ANA_LIST, with the job id) and never redone,
@@ -392,7 +393,7 @@ EOF
         local d=$1 r
         ST_STATE="daily report $d"; ST_CUR=""; write_status
         r=$( { remote_env; cat <<EOF
-python3 '$REPORT_PY' --date '$d' --start '${REPORT_TIME:-0930}' --processed '$SUKAP_OUT_BASE' --raw-base '$SUKAP_RAW_BASE' \
+python3 '$REPORT_PY' --date '$d' --processed '$SUKAP_OUT_BASE' --raw-base '$SUKAP_RAW_BASE' \
     --env-dir '$ENV_PLOT_DIR' --out-dir '$REPORT_DIR' --slot-map '$SLOT_MAP' > '$REPORT_DIR/report_$d.log' 2>&1
 r=\$(grep '^DAILY_REPORT_DONE' '$REPORT_DIR/report_$d.log' | tail -1)
 if [ -n "\$r" ]; then

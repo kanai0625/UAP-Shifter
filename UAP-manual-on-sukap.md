@@ -437,14 +437,18 @@ python3 runners/aus_pmt_summary.py $P PMT_label --raw-base /disk03/hk04/precalib
 | `$P/pedfit/ped_dist_<PMT>.png` | distributions of mu and sigma |
 | `$P/pedfit/ped_{mu,sigma}_map_<PMT>.png` | polar maps (angle = φ, radius = θ) |
 | `$P/pedfit/ped_{mu,sigma}_vs_point_<PMT>.png` | mu / sigma vs point number (measurement order = time of the raw wave0.dat) |
-| `$P/allpoints/allpoints_{charge,timing,sipm_timing}_<PMT>.png` | charge fit, timing fit (PMT), timing fit (SiPM) of every point, 8 × 8 per image (`_p2` above 64 points) |
+| `$P/allpoints/allpoints_{charge,timing,sipm_timing}_<PMT>.png` | charge fit, timing fit (PMT), timing fit (SiPM) of every point, 4 × 4 per image (`_p2`, `_p3` ... above 16 points) |
 
-Daily report of one night (scans started DATE 09:30 – next day 09:30), made by the automation every day at 09:30:
+Daily report of one day (scans started DATE 00:00 – 24:00), made by the automation every day at 09:30 for yesterday.
+Only scan / PMTs whose analysis is finished are reported: measurement over (no new raw point for 60 min, `--quiet-min`),
+every measured point analysed, merged plots and all-point images newer than the last point.
+The others are listed on page 1 as "not finished yet" and go into the next report (state: `daily_report/reported_scans.json`);
+a scan / PMT with no change for 12 h (`--stale-hours`) is reported anyway, marked "incomplete".
 ```
 python3 runners/aus_daily_report.py --date 20261116      # default: yesterday
 ```
 → `/disk03/hk04/precalib/production/aus/daily_report/AUS_daily_report_YYYYMMDD.pdf` and `public_html/precalib/aus_daily_check/daily_report/`.
-Page 1: every scan / PMT (PMT #1 / #2 from pmt_ch, `--slot-map 3:1,5:2`) with the events per point; page 2: ENV plot of the next day 09:00; then 6 pages per scan / PMT: all-point charge fit, all-point timing fit (PMT), gain map + gain vs θ, relative QE map + vs θ, TTS map + vs θ, all-point timing fit (SiPM).
+Page 1: every scan / PMT (PMT #1 / #2 from pmt_ch, `--slot-map 3:1,5:2`) with the events per point; page 2: ENV plot of the next day 09:00; then per scan / PMT: all-point charge fit, all-point timing fit (PMT) (4 × 4 points per page), gain map + gain vs φ / θ, relative QE map + vs φ / θ, TTS map + vs φ / θ, all-point timing fit (SiPM) (4 × 4 per page).
 
 ## AUS5 : automation on the Shifter PC
 Run on the Shifter PC (precalib@10.200.102.69) in this order, each in its own terminal (commands: `status | log | quit | help`):
