@@ -13,12 +13,15 @@ For every threshold V in --vthr (default 1.0, 1.2, ..., 3.0 mV) and ALL events (
              pulse (--nohit-ps, determined once at the largest V) -> PulseCharge kept, HasPulse = 0.
              Trigger (ch0) and SiPM (ch1): as before (NSIGMA x baseline sigma).
              -> <out>/root/vthr<V>mV/output_<point>.root   (same branches as aus_raw2root.py)
-  charge     uap/fit/aus_charge_bslim.py: 1 pedestal -> 2 SPE (2PE position fixed) -> 3 2PE amplitude
-             -> 4 backscatter with N_BS / N_SPE <= --bs-max (0.1)
-             -> <out>/charge/vthr<V>mV_steps.png, vthr<V>mV.png
+  charge     --model bslim (work9): uap/fit/aus_charge_bslim.py  1 pedestal -> 2 SPE (2PE position fixed)
+                                    -> 3 2PE amplitude -> 4 backscatter with N_BS / N_SPE <= --bs-max (0.1)
+             --model bs3   (work10): uap/fit/aus_charge_bs3.py  1 pedestal -> 2 SPE + 2PE -> 3 three BS
+                                    (SPE-ped, 2PE-SPE, 2PE-ped), N_s0/N_spe, N_2s/N_2pe, N_20/N_2pe <= --bs-max
+             -> <out>/charge/vthr<V>mV_steps.png, vthr<V>mV.png, all_vthr.png
   timing     delta t = PulseStartInterp(PMT) - PulseStartInterp(trigger), events with a pulse
              -> <out>/timing/delta_t_all.png (+ runners/aus_root2csv.py --kind timing per V unless --no-emg:
-                <out>/timing/vthr<V>mV/csv/aus_results.csv, figures/)
+                CSV / logs in <out>/emg/vthr<V>mV/, its PNGs copied to <out>/timing/vthr<V>mV_<name>.png)
+  Every PNG is directly in <out>/charge, <out>/timing, <out>/summary (no sub-folders).
   summary    <out>/vthr_summary.csv and <out>/summary/*.png  (gain, SPE sigma, resolution, N_BS/N_SPE,
              N_2PE/N_SPE vs Poisson, occupancy, P/V, chi2/ndf, pulse fraction, delta t peak / FWHM, TTS)
 """
@@ -36,7 +39,8 @@ HERE = Path(__file__).resolve().parent
 sys.path.insert(0, str(HERE.parent))
 sys.path.insert(0, str(HERE))
 import aus_raw2root as r2r  # noqa: E402
-from uap.fit import aus_charge_bslim as bsl  # noqa: E402
+import importlib  # noqa: E402
+import shutil  # noqa: E402
 
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s][vthr][%(levelname)s] %(message)s")
 log = logging.getLogger("vthr")
@@ -99,7 +103,9 @@ def main():
     ap.add_argument("--chunk", type=int, default=20000)
     ap.add_argument("--xr", default="-1,6", help="charge fit range [pC]")
     ap.add_argument("--bw", type=float, default=0.02, help="charge fit bin width [pC]")
-    ap.add_argument("--bs-max", type=float, default=0.1, help="N_BS / N_SPE upper limit")
+    ap.add_argument("--model", choices=["bslim", "bs3"], default="bslim",
+                    help="bslim: one BS, 4 steps (work9);  bs3: three BS components, 3 steps (work10)")
+    ap.add_argument("--bs-max", type=float, default=0.1, help="upper limit of every N_BS / N_peak ratio")
     ap.add_argument("--spe-gap", type=float, default=3.0, help="SPE start searched above ped + N sigma")
     ap.add_argument("--spe-up", type=float, default=1.0, help="step 2 SPE fit up to mu1 + N s1")
     ap.add_argument("--no-emg", action="store_true", help="no EMG timing fit (aus_root2csv.py --kind timing)")
@@ -113,13 +119,14 @@ def main():
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
 
+    bsl = importlib.import_module("uap.fit.aus_charge_" + a.model)
     vlist = [float(x) for x in a.vthr.replace(" ", "").split(",") if x]
     wd = Path(a.input_dir)
     point = wd.name.replace("wavesave_", "")
     serial = a.serial or wd.parent.name
     scan = wd.parent.parent.name
     out = Path(a.out).resolve()
-    for d in ("root", "charge", "timing", "summary"):
+    for d in ("root", "charge", "timing", "summary", "emg"):
         (out / d).mkdir(parents=True, exist_ok=True)
     xr = tuple(float(x) for x in a.xr.split(","))
     chans = r2r.find_channels(wd)
@@ -167,7 +174,8 @@ def main():
             tp = f["Tree_CH{}".format(pch)].arrays(["PulseCharge", "PulseStartInterp", "HasPulse"], library="np")
             tt = f["Tree_CH0"].arrays(["PulseStartInterp"], library="np") if "Tree_CH0" in f else None
         q = tp["PulseCharge"]
-        title = "{}  {}  {}  fixed threshold {:.1f} mV  ({} events)".format(serial, point, scan, v, q.size)
+        title = "{}  {}  {}  fixed threshold {:.1f} mV  ({} events, {})".format(serial, point, scan, v, q.size,
+                                                                                  a.model)
         res, sp = bsl.fit_charge(q, xr=xr, bw=a.bw, spe_gap=a.spe_gap, spe_up=a.spe_up, bs_max=a.bs_max)
         bsl.plot_steps(res, sp, title, out / "charge" / "{}_steps.png".format(vtag(v)))
         bsl.plot_final(res, sp, title, out / "charge" / "{}.png".format(vtag(v)))
@@ -179,13 +187,15 @@ def main():
             dts[v] = dt
             row["dt_peak_ns"], row["dt_fwhm_ns"] = stats_dt(dt)
         if not a.no_emg:
-            tdir = out / "timing" / vtag(v)
+            tdir = out / "emg" / vtag(v)
             cmd = [sys.executable, str(HERE / "aus_root2csv.py"), "--kind", "timing", "--root", str(roots[v]),
                    "--serial", serial, "--pmt-ch", str(pch), "--pmt-twin", str(a.pmt_twin), "--out", str(tdir)]
             tdir.mkdir(parents=True, exist_ok=True)
             with open(tdir / "timing.log", "w") as lf:
                 rc = subprocess.call(cmd, stdout=lf, stderr=subprocess.STDOUT)
             csv = tdir / "csv" / "aus_results.csv"
+            for png in sorted(tdir.rglob("*.png")):                 # flat: <out>/timing/vthr<V>mV_<name>.png
+                shutil.copy2(png, out / "timing" / "{}_{}".format(vtag(v), png.name))
             if rc == 0 and csv.exists():
                 t = pd.read_csv(csv).iloc[-1]
                 for c in ("mu", "mu_err", "FWHM_signal", "FWHM", "sig_yield", "sig_err", "late_fraction"):
@@ -194,9 +204,9 @@ def main():
             else:
                 log.warning("V = %.1f mV: EMG timing fit failed (see %s)", v, tdir / "timing.log")
         rows.append(row)
-        log.info("V = %.1f mV: %s  gain %.3e  SPE %.3f pC  N_BS/N_SPE %.3f  N_2PE/N_SPE %.4f (Poisson %.4f)  P/V %.2f",
+        log.info("V = %.1f mV: %s  gain %.3e  SPE %.3f pC  N_BS(SPE)/N_SPE %.3f  N_2PE/N_SPE %.4f (Poisson %.4f)  P/V %.2f",
                  v, res.get("status"), res.get("gain_pedestal_subtracted", np.nan), res.get("spe_mean", np.nan),
-                 res.get("bs_over_spe", np.nan), res.get("pe2_over_spe", np.nan),
+                 res.get("bs_over_spe", res.get("bs_s0_over_spe", np.nan)), res.get("pe2_over_spe", np.nan),
                  res.get("pe2_over_spe_poisson", np.nan), res.get("peak_to_valley", np.nan))
 
     df = pd.DataFrame(rows)
@@ -216,7 +226,7 @@ def main():
         if ref is not None and ref in df.columns:
             ax.plot(df["vthr_mV"], df[ref].astype(float), "s--", color="#898781", ms=4, lw=1, label="Poisson: occupancy / 2")
             ax.legend(fontsize=9)
-        if col == "bs_over_spe":
+        if col.startswith("bs_") and "_over_" in col:
             ax.axhline(a.bs_max, color="#c22a2a", ls=":", lw=1)
         ax.set_xlabel("fixed PulseStart threshold (mV)")
         ax.set_ylabel(ylabel)
@@ -233,6 +243,9 @@ def main():
     vs("ped_sigma", "pedestal sigma (pC)", "ped_sigma", "ped_sigma_err")
     vs("resolution", "SPE resolution sigma / (SPE - ped) (%)", "resolution")
     vs("bs_over_spe", "N_BS / N_SPE", "bs_over_spe", "bs_over_spe_err")
+    vs("bs_s0_over_spe", "N_BS(SPE-ped) / N_SPE", "bs_s0_over_spe", "bs_s0_over_spe_err")
+    vs("bs_2s_over_2pe", "N_BS(2PE-SPE) / N_2PE", "bs_2s_over_2pe", "bs_2s_over_2pe_err")
+    vs("bs_20_over_2pe", "N_BS(2PE-ped) / N_2PE", "bs_20_over_2pe", "bs_20_over_2pe_err")
     vs("pe2_over_spe", "N_2PE / N_SPE", "pe2_over_spe", ref="pe2_over_spe_poisson")
     vs("occupancy", "occupancy  -ln(N_ped / N)", "occupancy")
     vs("peak_to_valley", "peak / valley", "peak_to_valley")
