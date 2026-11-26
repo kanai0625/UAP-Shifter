@@ -19,6 +19,8 @@ For every threshold V in --vthr (default 1.0, 1.2, ..., 3.0 mV) and ALL events (
                                     (SPE-ped, 2PE-SPE, 2PE-ped), N_s0/N_spe, N_2s/N_2pe, N_20/N_2pe <= --bs-max
              --model emg   (work11): uap/fit/aus_charge_emg.py  ped / SPE / 2PE as EMG (positive tail),
                                     1 pedestal -> 2 SPE + 2PE -> 3 BS SPE-ped (N_s0/N_spe <= --bs-max)
+             --model lowq  (work12): uap/fit/aus_charge_lowq.py  N_spe[(1-w_spe) G + w_spe EMG_s0] + 2PE alike,
+                                    w_spe, w_2pe <= --bs-max; 1 pedestal -> 2 SPE + 2PE -> 3 low-charge EMG
              -> <out>/charge/vthr<V>mV_steps.png, vthr<V>mV.png, all_vthr.png
   timing     delta t = PulseStartInterp(PMT) - PulseStartInterp(trigger), events with a pulse
              -> <out>/timing/delta_t_all.png (+ runners/aus_root2csv.py --kind timing per V unless --no-emg:
@@ -109,9 +111,10 @@ def main():
     ap.add_argument("--chunk", type=int, default=20000)
     ap.add_argument("--xr", default="-1,6", help="charge fit range [pC]")
     ap.add_argument("--bw", type=float, default=0.02, help="charge fit bin width [pC]")
-    ap.add_argument("--model", choices=["bslim", "bs3", "emg"], default="bslim",
+    ap.add_argument("--model", choices=["bslim", "bs3", "emg", "lowq"], default="bslim",
                     help="bslim: one BS, 4 steps (work9);  bs3: three BS components, 3 steps (work10);  "
-                         "emg: EMG peaks (positive tails) + BS SPE-ped, 3 steps (work11)")
+                         "emg: EMG peaks (positive tails) + BS SPE-ped, 3 steps (work11);  "
+                         "lowq: Gaussian peaks + low-charge EMG parts of SPE / 2PE, w <= --bs-max (work12)")
     ap.add_argument("--bs-max", type=float, default=0.1, help="upper limit of every N_BS / N_peak ratio")
     ap.add_argument("--spe-gap", type=float, default=3.0, help="SPE start searched above ped + N sigma")
     ap.add_argument("--spe-up", type=float, default=1.0, help="step 2 SPE fit up to mu1 + N s1")
@@ -328,9 +331,9 @@ def main():
             else:
                 log.warning("V = %.1f mV: EMG timing fit failed (see %s)", v, tdir / "timing.log")
         rows.append(row)
-        log.info("V = %.1f mV: %s  gain %.3e  SPE %.3f pC  N_BS(SPE)/N_SPE %.3f  N_2PE/N_SPE %.4f (Poisson %.4f)  P/V %.2f",
+        log.info("V = %.1f mV: %s  gain %.3e  SPE %.3f pC  N_BS(SPE)/N_SPE or w_spe %.3f  N_2PE/N_SPE %.4f (Poisson %.4f)  P/V %.2f",
                  v, res.get("status"), res.get("gain_pedestal_subtracted", np.nan), res.get("spe_mean", np.nan),
-                 res.get("bs_over_spe", res.get("bs_s0_over_spe", np.nan)), res.get("pe2_over_spe", np.nan),
+                 res.get("bs_over_spe", res.get("bs_s0_over_spe", res.get("w_spe", np.nan))), res.get("pe2_over_spe", np.nan),
                  res.get("pe2_over_spe_poisson", np.nan), res.get("peak_to_valley", np.nan))
 
     valley_summary()
@@ -373,6 +376,12 @@ def main():
     vs("ped_tau", "pedestal EMG tau (pC)", "ped_tau", "ped_tau_err")
     vs("spe_tau", "SPE EMG tau (pC)", "spe_tau", "spe_tau_err")
     vs("spe_mu", "SPE EMG mu (Gaussian part) (pC)", "spe_mu", "spe_mu_err")
+    vs("w_spe", "w_spe = N_s0 / N_spe", "w_spe", "w_spe_err")
+    vs("w_2pe", "w_2pe = N_20 / N_2pe", "w_2pe", "w_2pe_err")
+    vs("s0_mu", "low-charge EMG mu (pC)", "s0_mu", "s0_mu_err")
+    vs("s0_sigma", "low-charge EMG sigma (pC)", "s0_sigma", "s0_sigma_err")
+    vs("s0_tau", "low-charge EMG tau (pC)", "s0_tau", "s0_tau_err")
+    vs("gain_mean_all", "gain from the mean SPE charge (Gaussian + low-q part)", "gain_mean_all")
     vs("resolution", "SPE resolution sigma / (SPE - ped) (%)", "resolution")
     vs("bs_over_spe", "N_BS / N_SPE", "bs_over_spe", "bs_over_spe_err")
     vs("bs_s0_over_spe", "N_BS(SPE-ped) / N_SPE", "bs_s0_over_spe", "bs_s0_over_spe_err")
