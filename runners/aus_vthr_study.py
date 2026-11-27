@@ -33,6 +33,9 @@ For every threshold V in --vthr (default 1.0, 1.2, ..., 3.0 mV) and ALL events (
                                     N_ped, w_ped fitted; SPE G + BS + 2PE on data - pedestal (chi2, data variance)
              --model fit2  (work19): uap/fit/aus_charge_fit2.py  pedestal core + wide fitted on [-1, 0] pC only and
                                     extrapolated; SPE G + BS + 2PE on data - pedestal; + charge/vthr<V>mV_pedneg.png
+             --model fit3  (work20): uap/fit/aus_charge_fit3.py  pedestal = data mirrored at its centre (no model),
+                                    2-Gaussian description of it as a diagnostic, SPE G + BS + 2PE on data - pedestal;
+                                    model-independent occupancy (counting) and gain (mean light charge / occupancy)
              -> <out>/charge/vthr<V>mV_steps.png, vthr<V>mV.png, all_vthr.png
   timing     delta t = PulseStartInterp(PMT) - PulseStartInterp(trigger), events with a pulse
              -> <out>/timing/delta_t_all.png (+ runners/aus_root2csv.py --kind timing per V unless --no-emg:
@@ -70,6 +73,17 @@ import shutil  # noqa: E402
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s][vthr][%(levelname)s] %(message)s")
 log = logging.getLogger("vthr")
 DT_NS = 2.0
+QQ = 0.5 * (2000.0 / 16384.0) * DT_NS / 50.0     # charge quantum [pC]: (S60 - 1.5 S40) is a multiple of 0.5 ADC
+
+
+def align(lo, hi, bw, on=True):
+    """range and bin width on the charge quanta: bw = integer x QQ, edges at half quanta"""
+    if not on:
+        return (lo, hi), bw
+    nq = max(1, int(round(bw / QQ)))
+    lo2 = (np.floor(lo / QQ) - 0.5) * QQ
+    nb = int(np.ceil((hi - lo2) / (nq * QQ)))
+    return (lo2, lo2 + nb * nq * QQ), nq * QQ
 
 
 def vtag(v):
@@ -112,6 +126,12 @@ def stats_dt(dt):
     return float(c[k]), float(c[r] - c[l])
 
 
+def r2r_fit_center(x, pk, sig):
+    from uap.fit.aus_charge_steps import fit_pedestal
+    r = fit_pedestal(np.asarray(x), pk, sig, 1.0)
+    return r["mean"] if r else pk
+
+
 def pedwin_study(a, wd, chans, pch, serial, point, scan, out, vlist):
     """charge of fixed windows (laser / no laser), single vs double pedestal Gaussian"""
     import pandas as pd
@@ -149,7 +169,8 @@ def pedwin_study(a, wd, chans, pch, serial, point, scan, out, vlist):
             q[k].append(v[:, st:st + L].sum(axis=1) * DT_NS / 50.0)
     q = {k: np.concatenate(x) for k, x in q.items()}
 
-    fr = tuple(float(x) for x in a.pedwin_range.split(","))
+    fr, _ = align(*(float(x) for x in a.pedwin_range.split(",")), a.bw, not a.no_align)
+    from uap.fit import aus_charge_fit3 as f3
     rows = []
     for k, x in q.items():
         sp = m.Spectrum(x, fr, a.bw)
@@ -177,6 +198,49 @@ def pedwin_study(a, wd, chans, pch, serial, point, scan, out, vlist):
                    double_chi2=q2_["chi2"], double_ndf=q2_["ndf"], delta_chi2=q1_["chi2"] - q2_["chi2"],
                    n_above_4sigma_to_1p4=int(np.sum((x > s4) & (x <= 1.4))), n_above_1p4=int(np.sum(x > 1.4)),
                    frac_above_4sigma_to_1p4=float(np.mean((x > s4) & (x <= 1.4))))
+        # mirror test: data mirrored at the pedestal centre, excess on the right side
+        qs = f3.QSpectrum(x, (-1.5, 2.0), max(1, int(round(a.bw / QQ))))
+        pk = float(qs.x[int(np.argmax(qs.counts))])
+        pf = r2r_fit_center(x, pk, p1_["s0"])
+        c2q = int(np.rint(2 * pf / QQ))
+        pedf, rightf = f3.mirror(qs, c2q)
+        pedm = qs.rebin(pedf)
+        exc = qs.counts - pedm
+        mu_c = 0.5 * c2q * QQ
+        sel = (qs.x > mu_c + 3 * p1_["s0"]) & (qs.x <= 1.4)
+        sel2 = (qs.x > mu_c + 0.5 * qs.bw) & (qs.x <= mu_c + 3 * p1_["s0"])
+        row.update(mirror_center=mu_c, mirror_excess_3sig_1p4=float(exc[sel].sum()),
+                   mirror_excess_3sig_1p4_err=float(np.sqrt(np.sum(qs.counts[sel] + pedm[sel]))),
+                   mirror_excess_0_3sig=float(exc[sel2].sum()),
+                   mirror_excess_0_3sig_err=float(np.sqrt(np.sum(qs.counts[sel2] + pedm[sel2]))),
+                   n_right_3sig_1p4=float(qs.counts[sel].sum()))
+        log.info("[pedwin %-5s] mirror at %.5f pC: excess (data - mirror) in (mu+3s, 1.4] = %.0f +- %.0f of %.0f, "
+                 "in (mu, mu+3s] = %.0f +- %.0f", k, mu_c, row["mirror_excess_3sig_1p4"],
+                 row["mirror_excess_3sig_1p4_err"], row["n_right_3sig_1p4"], row["mirror_excess_0_3sig"],
+                 row["mirror_excess_0_3sig_err"])
+        fig, (ax, ar) = plt.subplots(2, 1, figsize=(9, 7), sharex=True, gridspec_kw=dict(height_ratios=(3, 1.4)))
+        kk = qs.counts > 0
+        ax.errorbar(qs.x[kk], qs.counts[kk], yerr=np.sqrt(qs.counts[kk]), fmt=".", ms=2, lw=0.6, color="#0b0b0b",
+                    label="data")
+        ax.step(qs.x, pedm, where="mid", color="#898781", lw=1.2, label="data mirrored at the centre")
+        ax.set_yscale("log")
+        ax.set_ylim(0.5, max(qs.counts.max(), 1) * 3)
+        ax.grid(True, color="#e1e0d9", lw=0.6)
+        ax.legend(fontsize=9)
+        ax.set_title("{}  {}  {}   window {} [{}, {})   mirror test".format(serial, point, scan, k, wins[k],
+                                                                             wins[k] + L), fontsize=10)
+        rmask = qs.x > mu_c
+        ar.errorbar(qs.x[rmask], exc[rmask], yerr=np.sqrt(np.maximum(qs.counts[rmask] + pedm[rmask], 1)), fmt=".",
+                    ms=2, color="#0b0b0b")
+        ar.axhline(0, color="#c22a2a", ls=":", lw=1)
+        ar.set_ylabel("data - mirror")
+        ar.set_xlabel("charge (pC)")
+        ar.grid(True, color="#e1e0d9", lw=0.6)
+        lim = max(5 * np.sqrt(np.median(np.maximum(qs.counts[rmask & (qs.x < 1.4)], 1))), 20)
+        ar.set_ylim(-lim, lim)
+        fig.tight_layout()
+        fig.savefig(out / "summary" / "pedwin_{}_mirror.png".format(k), dpi=110)
+        plt.close(fig)
         rows.append(row)
         log.info("[pedwin %-5s] [%d,%d) single: mu %.4f s %.4f chi2/ndf %.0f/%d | double: core %.4f/%.4f wide %.3f/%.3f "
                  "w %.4f (%.0f ev) chi2/ndf %.0f/%d | events %.3f..1.4 pC: %d, >1.4 pC: %d", k, wins[k], wins[k] + L,
@@ -236,8 +300,13 @@ def main():
     ap.add_argument("--nsigma", type=float, default=2.2, help="trigger / SiPM PulseStart threshold (sigma)")
     ap.add_argument("--chunk", type=int, default=20000)
     ap.add_argument("--xr", default="-1,6", help="charge fit range [pC]")
-    ap.add_argument("--bw", type=float, default=0.02, help="charge fit bin width [pC]")
-    ap.add_argument("--model", choices=["bslim", "bs3", "emg", "lowq", "ped2", "ebs", "wbs", "p2bs", "fit1", "fit2"], default="bslim",
+    ap.add_argument("--bw", type=float, default=8 * QQ,
+                    help="charge fit bin width [pC], rounded to an integer number of charge quanta "
+                         "(QQ = 0.00244 pC; default 8 QQ = 0.0195 pC)")
+    ap.add_argument("--no-align", action="store_true",
+                    help="do not put the bins on the charge quanta (old behaviour: 0.02 pC from -1 pC gives a "
+                         "+-12 %% bin-to-bin pattern)")
+    ap.add_argument("--model", choices=["bslim", "bs3", "emg", "lowq", "ped2", "ebs", "wbs", "p2bs", "fit1", "fit2", "fit3"], default="bslim",
                     help="bslim: one BS, 4 steps (work9);  bs3: three BS components, 3 steps (work10);  "
                          "emg: EMG peaks (positive tails) + BS SPE-ped, 3 steps (work11);  "
                          "lowq: Gaussian peaks + low-charge EMG parts of SPE / 2PE, w <= --bs-max (work12);  "
@@ -248,7 +317,8 @@ def main():
                          "fit1: pedestal shape (core + wide) from the pedestal window, N_ped / w_ped fitted, "
                          "SPE + BS + 2PE on data - pedestal (work18);  "
                          "fit2: pedestal core + wide fitted on the negative side only (q < --fit2-neg-hi), "
-                         "extrapolated, SPE + BS + 2PE on data - pedestal (work19)")
+                         "extrapolated, SPE + BS + 2PE on data - pedestal (work19);  "
+                         "fit3: pedestal = data mirrored at its centre, SPE + BS + 2PE on data - pedestal (work20)")
     ap.add_argument("--fit2-neg-hi", type=float, default=0.0, help="fit2: pedestal fitted for q < this [pC] (default 0)")
     ap.add_argument("--fit2-tie-mu", action="store_true", help="fit2: mu_wide = mu_core (5 pedestal parameters)")
     ap.add_argument("--pedshape-csv", default=None,
@@ -289,7 +359,9 @@ def main():
     out = Path(a.out).resolve()
     for d in ("root", "charge", "timing", "summary", "emg"):
         (out / d).mkdir(parents=True, exist_ok=True)
-    xr = tuple(float(x) for x in a.xr.split(","))
+    xr, a.bw = align(*(float(x) for x in a.xr.split(",")), a.bw, not a.no_align)
+    log.info("charge histograms: %.5f .. %.5f pC, bin %.6f pC (%s)", xr[0], xr[1], a.bw,
+             "{:.0f} charge quanta, edges at half quanta".format(a.bw / QQ) if not a.no_align else "not aligned")
     chans = r2r.find_channels(wd)
     pch = pmt_channel(wd, chans, a.pmt_ch)
     log.info("%s / %s / %s  PMT ch%d  thresholds %s mV  events %s  -> %s", scan, serial, point, pch, vlist,
