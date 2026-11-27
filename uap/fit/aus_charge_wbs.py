@@ -6,7 +6,8 @@ AUS charge fit: pedestal + SPE (Gaussian + backscatter part) + 2PE (work15):
        + N_2pe G(mu_2pe, s_2pe)
   BS_s0(q) = erf((q - mu_ped)/s_ped) - erf((q - mu_spe)/s_spe)    (SPE -> pedestal, UAP shape)
   mu_2pe = mu_ped + 2 (mu_spe - mu_ped),  s_2pe^2 = s_ped^2 + 4 (s_spe - s_ped)^2
-  constraints  w_spe <= W_MAX (0.1) (N_s0 = w_spe N_spe),  N_2pe < N_spe
+  constraints  w_spe <= W_MAX (--w-max, default 0.1; work15 runs without it: 0.999) (N_s0 = w_spe N_spe),
+               N_2pe < N_spe
   Every component is normalised inside the fit range; binned extended Poisson likelihood.
 
 Steps
@@ -187,7 +188,7 @@ def fit_charge(data, xr=(-1.0, 6.0), bw=0.02, ped_window=2.0, spe_gap=3.0, bs_ma
                n0=(0, 5 * N), n1=(0, 5 * N), f=(0.0, 0.999), w1=(0.0, w_max))
     free = ("mu0", "s0", "n0", "mu1", "s1", "n1", "f", "w1")
     best = None
-    for w0 in (0.2 * w_max, 0.5 * w_max, 0.8 * w_max):
+    for w0 in sorted({min(w, 0.9 * w_max) for w in (0.02, 0.1, 0.3)}):     # start values (also without a limit)
         pr, er, qr = minuit_fit(sp, dict(p, w1=w0), free, lim)
         if best is None or qr["chi2"] < best[2]["chi2"]:
             best = (pr, er, qr)
