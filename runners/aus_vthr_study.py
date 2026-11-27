@@ -36,6 +36,9 @@ For every threshold V in --vthr (default 1.0, 1.2, ..., 3.0 mV) and ALL events (
              --model fit3  (work20): uap/fit/aus_charge_fit3.py  pedestal = data mirrored at its centre (no model),
                                     2-Gaussian description of it as a diagnostic, SPE G + BS + 2PE on data - pedestal;
                                     model-independent occupancy (counting) and gain (mean light charge / occupancy)
+             --model fit4  (work21): uap/fit/aus_charge_fit4.py  as fit3, pedestal centre = least left/right asymmetry,
+                                    2PE = SPE (x) SPE convolution, gain = (mu_spe - mu_c)/e, centre systematics;
+                                    + charge/vthr<V>mV_ped2g.png (mirrored pedestal, 1 and 2 Gaussian fits)
              -> <out>/charge/vthr<V>mV_steps.png, vthr<V>mV.png, all_vthr.png
   timing     delta t = PulseStartInterp(PMT) - PulseStartInterp(trigger), events with a pulse
              -> <out>/timing/delta_t_all.png (+ runners/aus_root2csv.py --kind timing per V unless --no-emg:
@@ -306,7 +309,7 @@ def main():
     ap.add_argument("--no-align", action="store_true",
                     help="do not put the bins on the charge quanta (old behaviour: 0.02 pC from -1 pC gives a "
                          "+-12 %% bin-to-bin pattern)")
-    ap.add_argument("--model", choices=["bslim", "bs3", "emg", "lowq", "ped2", "ebs", "wbs", "p2bs", "fit1", "fit2", "fit3"], default="bslim",
+    ap.add_argument("--model", choices=["bslim", "bs3", "emg", "lowq", "ped2", "ebs", "wbs", "p2bs", "fit1", "fit2", "fit3", "fit4"], default="bslim",
                     help="bslim: one BS, 4 steps (work9);  bs3: three BS components, 3 steps (work10);  "
                          "emg: EMG peaks (positive tails) + BS SPE-ped, 3 steps (work11);  "
                          "lowq: Gaussian peaks + low-charge EMG parts of SPE / 2PE, w <= --bs-max (work12);  "
@@ -318,7 +321,9 @@ def main():
                          "SPE + BS + 2PE on data - pedestal (work18);  "
                          "fit2: pedestal core + wide fitted on the negative side only (q < --fit2-neg-hi), "
                          "extrapolated, SPE + BS + 2PE on data - pedestal (work19);  "
-                         "fit3: pedestal = data mirrored at its centre, SPE + BS + 2PE on data - pedestal (work20)")
+                         "fit3: pedestal = data mirrored at its centre, SPE + BS + 2PE on data - pedestal (work20);  "
+                         "fit4: fit3 with the centre of least asymmetry (+- 1 half quantum as systematics) and "
+                         "2PE = SPE * SPE convolution (work21)")
     ap.add_argument("--fit2-neg-hi", type=float, default=0.0, help="fit2: pedestal fitted for q < this [pC] (default 0)")
     ap.add_argument("--fit2-tie-mu", action="store_true", help="fit2: mu_wide = mu_core (5 pedestal parameters)")
     ap.add_argument("--pedshape-csv", default=None,
@@ -632,6 +637,12 @@ def main():
     vs("s0_sigma", "low-charge EMG sigma (pC)", "s0_sigma", "s0_sigma_err")
     vs("s0_tau", "low-charge EMG tau (pC)", "s0_tau", "s0_tau_err")
     vs("gain_mean_all", "gain from the mean SPE charge (Gaussian + low-q part)", "gain_mean_all")
+    vs("gain_mean_model", "gain from the mean 1PE charge (model)", "gain_mean_model")
+    vs("gain_light_mean", "gain from the mean light charge / occupancy", "gain_light_mean")
+    vs("sys_centre_gain", "gain: pedestal-centre systematic", "sys_centre_gain")
+    vs("sys_centre_occupancy", "occupancy: pedestal-centre systematic", "sys_centre_occupancy")
+    vs("occupancy_counting", "occupancy  -ln(N_ped / N), counting", "occupancy_counting")
+    vs("ped2g_chi2", "mirrored pedestal: 2-Gaussian chi2", "ped2g_chi2")
     vs("resolution", "SPE resolution sigma / (SPE - ped) (%)", "resolution")
     vs("bs_over_spe", "N_BS / N_SPE", "bs_over_spe", "bs_over_spe_err")
     vs("bs_s0_over_spe", "N_BS(SPE-ped) / N_SPE", "bs_s0_over_spe", "bs_s0_over_spe_err")
