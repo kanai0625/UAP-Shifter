@@ -27,6 +27,8 @@ For every threshold V in --vthr (default 1.0, 1.2, ..., 3.0 mV) and ALL events (
                                     + N_s0 BS(SPE-ped); w_spe <= --w-max, N_s0/N_spe <= --bs-max
              --model wbs   (work15): uap/fit/aus_charge_wbs.py  N_ped G + N_spe[(1-w_spe) G + w_spe BS] + N_2pe G,
                                     w_spe <= --w-max; 1 pedestal -> 2 SPE + 2PE -> 3 + BS part, all free
+             --model p2bs  (work16): uap/fit/aus_charge_p2bs.py  N_ped[(1-w_ped) G + w_ped G_wide]
+                                    + N_spe[(1-w_spe) G + w_spe BS] + N_2pe G
              -> <out>/charge/vthr<V>mV_steps.png, vthr<V>mV.png, all_vthr.png
   timing     delta t = PulseStartInterp(PMT) - PulseStartInterp(trigger), events with a pulse
              -> <out>/timing/delta_t_all.png (+ runners/aus_root2csv.py --kind timing per V unless --no-emg:
@@ -117,14 +119,15 @@ def main():
     ap.add_argument("--chunk", type=int, default=20000)
     ap.add_argument("--xr", default="-1,6", help="charge fit range [pC]")
     ap.add_argument("--bw", type=float, default=0.02, help="charge fit bin width [pC]")
-    ap.add_argument("--model", choices=["bslim", "bs3", "emg", "lowq", "ped2", "ebs", "wbs"], default="bslim",
+    ap.add_argument("--model", choices=["bslim", "bs3", "emg", "lowq", "ped2", "ebs", "wbs", "p2bs"], default="bslim",
                     help="bslim: one BS, 4 steps (work9);  bs3: three BS components, 3 steps (work10);  "
                          "emg: EMG peaks (positive tails) + BS SPE-ped, 3 steps (work11);  "
                          "lowq: Gaussian peaks + low-charge EMG parts of SPE / 2PE, w <= --bs-max (work12);  "
                          "ped2: pedestal core + wide Gaussian, SPE + low-charge EMG (w_spe <= --bs-max), 2PE (work13);  "
                          "ebs: pedestal + SPE (Gaussian + low-charge EMG, w_spe <= --w-max) + 2PE + BS (N_s0/N_spe <= --bs-max) (work14);  "
-                         "wbs: pedestal + SPE (Gaussian + BS part, w_spe <= --w-max) + 2PE (work15)")
-    ap.add_argument("--w-max", type=float, default=0.1, help="ebs, wbs: upper limit of w_spe")
+                         "wbs: pedestal + SPE (Gaussian + BS part, w_spe <= --w-max) + 2PE (work15);  "
+                         "p2bs: pedestal core + wide + SPE (Gaussian + BS part, w_spe <= --w-max) + 2PE (work16)")
+    ap.add_argument("--w-max", type=float, default=0.1, help="ebs, wbs, p2bs: upper limit of w_spe (0.999 = none)")
     ap.add_argument("--bs-max", type=float, default=0.1, help="upper limit of every N_BS / N_peak ratio")
     ap.add_argument("--spe-gap", type=float, default=3.0, help="SPE start searched above ped + N sigma")
     ap.add_argument("--spe-up", type=float, default=1.0, help="step 2 SPE fit up to mu1 + N s1")
