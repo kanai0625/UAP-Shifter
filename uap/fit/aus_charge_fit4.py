@@ -25,6 +25,9 @@ Pedestal centre: the half-quantum c that minimises the asymmetry
   A(c) = sum_{|q - c| < 2 sigma} (n(q) - n(2c - q))^2 / (n(q) + n(2c - q))      (one-quantum histogram)
   The fit is repeated with c +- one half quantum: the changes are the "centre" systematic errors.
 Gain = (mu_spe - mu_c) / e = m / e   (mu_c ~ 0; mu_spe itself is also written).
+Errors: stat = HESSE of the SPE fit; N_ped stat: N_ped = 2 L + C, var = 4 L (1 - L/N) + C (binomial split);
+        occupancy stat from N_ped, N_spe and N_2pe/N_spe; centre = max change for c +- one half quantum;
+        *_err_total = sqrt(stat^2 + centre^2)  (gain, occupancy, w_spe, N_ped).
 Mean charge of one PE (model): (1 - w) m + w m / 2.
 """
 
@@ -165,15 +168,26 @@ def _fit_at(sp, data, c2, spe_gap, spe_bin, w_max, N):
                 chi2_resid=float(m.fval), valid=bool(m.valid), seed=seed, note=note, vlo=vlo, comp=comp)
 
 
-def _numbers(r, N):
+def _numbers(r, N, sp=None):
     p, e = r["p"], r["e"]
     m = p["mu1"] - r["mu_c"]
     n0 = float(r["ped"].sum())
     n2 = p["f"] * p["n1"]
     ntot = n0 + p["n1"] + n2
     occ = -np.log(n0 / ntot) if 0 < n0 < ntot else np.nan
-    return dict(m=m, n0=n0, n2=n2, occ=occ, gain=m / E_CHARGE_PC, gain_err=e["mu1"] / E_CHARGE_PC,
-                mean_pe=(1 - p["w1"]) * m + p["w1"] * m / 2)
+    out = dict(m=m, n0=n0, n2=n2, occ=occ, gain=m / E_CHARGE_PC, gain_err=e["mu1"] / E_CHARGE_PC,
+               mean_pe=(1 - p["w1"]) * m + p["w1"] * m / 2)
+    if sp is not None:
+        # N_ped = 2 L + C (L: events left of the centre, C: the centre quantum if the centre is on a quantum);
+        # L binomial in N  ->  var(N_ped) = 4 L (1 - L/N) + C
+        j = sp.j0 + np.arange(sp.fine.size)
+        L = float(sp.fine[2 * j < r["c2"]].sum())
+        C = float(sp.fine[2 * j == r["c2"]].sum())
+        s_n0 = float(np.sqrt(4 * L * (1 - L / N) + C))
+        s_occ = float(np.sqrt((s_n0 * (1 / n0 - 1 / ntot)) ** 2 + ((1 + p["f"]) * e["n1"] / ntot) ** 2 +
+                              (p["n1"] * e["f"] / ntot) ** 2)) if n0 > 0 else np.nan
+        out.update(s_n0=s_n0, s_occ=s_occ, s_occ_counting=s_n0 / n0 if n0 > 0 else np.nan)
+    return out
 
 
 def fit_charge(data, xr=(-1.0, 6.0), bw=0.01953125, spe_gap=3.0, w_max=0.999, spe_bin=0.05, **_):
@@ -199,7 +213,7 @@ def fit_charge(data, xr=(-1.0, 6.0), bw=0.01953125, spe_gap=3.0, w_max=0.999, sp
     if r is None:
         res["status"] = "no SPE start"
         return res, sp
-    nb = _numbers(r, N)
+    nb = _numbers(r, N, sp)
     p, e, g = r["p"], r["e"], r["g"]
     sysd = {}
     for k in (-1, 1):
@@ -236,6 +250,12 @@ def fit_charge(data, xr=(-1.0, 6.0), bw=0.01953125, spe_gap=3.0, w_max=0.999, sp
                if nb["occ"] > 0 else np.nan,
                sys_centre_gain=sysd.get("gain", np.nan), sys_centre_occupancy=sysd.get("occupancy", np.nan),
                sys_centre_w_spe=sysd.get("w_spe", np.nan), sys_centre_n_ped=sysd.get("n_ped", np.nan),
+               ped_yield_err_stat=nb["s_n0"], occupancy_err_stat=nb["s_occ"],
+               occupancy_counting_err_stat=nb["s_occ_counting"],
+               gain_err_total=float(np.hypot(nb["gain_err"], sysd.get("gain", 0.0))),
+               occupancy_err_total=float(np.hypot(nb["s_occ"], sysd.get("occupancy", 0.0))),
+               w_spe_err_total=float(np.hypot(e["w1"], sysd.get("w_spe", 0.0))),
+               ped_yield_err_total=float(np.hypot(nb["s_n0"], sysd.get("n_ped", 0.0))),
                resolution=p["s1"] / nb["m"] * 100 if nb["m"] > 0 else np.nan,
                chi2=r["chi2"], ndf=r["ndf"], chi2_resid=r["chi2_resid"], fit_valid=r["valid"])
     c = np.convolve(sp.counts, np.ones(5) / 5.0, mode="same")
@@ -388,11 +408,14 @@ def plot_final(res, sp, title, out_png):
         tot = ped + sum(comp.values())
         ax.plot(sp.x, tot, color=COL["total"], lw=1.3, label="total")
         ax.text(0.97, 0.95, "\n".join([
-            "gain = (mu_spe - mu_c)/e = {:.4e} +- {:.1e} (centre syst {:.1e})".format(
-                res["gain"], res["gain_err"], res["sys_centre_gain"]),
-            "mu_spe {:.4f} pC, sigma {:.3f}, w(BS) {:.4f}".format(res["spe_mean"], res["spe_sigma"], res["w_spe"]),
-            "pedestal centre {:.5f} pC, N_ped {:.0f}".format(res["ped_mean"], res["ped_yield"]),
-            "occupancy {:.5f} (centre syst {:.5f})".format(res["occupancy"], res["sys_centre_occupancy"]),
+            "gain = (mu_spe - mu_c)/e = {:.4e} +- {:.1e} (stat {:.1e}, centre {:.1e})".format(
+                res["gain"], res["gain_err_total"], res["gain_err"], res["sys_centre_gain"]),
+            "mu_spe {:.4f} pC, sigma {:.3f}, w(BS) {:.4f} +- {:.4f}".format(
+                res["spe_mean"], res["spe_sigma"], res["w_spe"], res["w_spe_err_total"]),
+            "pedestal centre {:.5f} pC, N_ped {:.0f} +- {:.0f}".format(res["ped_mean"], res["ped_yield"],
+                                                                     res["ped_yield_err_total"]),
+            "occupancy {:.5f} +- {:.5f} (stat {:.5f}, centre {:.5f})".format(
+                res["occupancy"], res["occupancy_err_total"], res["occupancy_err_stat"], res["sys_centre_occupancy"]),
             "N_2pe/N_spe = {:.4f}  (Poisson {:.4f})".format(res["pe2_over_spe"], res["pe2_over_spe_poisson"]),
             "P/V = {:.2f}   chi2/ndf (q > mu_c) = {:.0f}/{}".format(res["peak_to_valley"], res["chi2"], res["ndf"])]),
             transform=ax.transAxes, ha="right", va="top", fontsize=8.3)
