@@ -226,7 +226,7 @@ def fit_charge(data, xr=(-1.0, 6.0), bw=0.02, ped_window=2.0, spe_gap=3.0, bs_ma
                pe2_mean=g2[0], pe2_sigma=g2[1],
                lowq_mu=p["mus"], lowq_mu_err=e3["mus"], lowq_sigma=p["ss"], lowq_sigma_err=e3["ss"],
                lowq_tau=p["ts"], lowq_tau_err=e3["ts"], lowq_mean=p["mus"] + p["ts"],
-               ped_yield=y["n_ped"], bs_lowq_yield=y["bs"], bs_s0_over_spe=p["r"], bs_s0_over_spe_err=e3["r"],
+               ped_yield=y["n_ped"], bs_s0_yield=y["bs"], bs_s0_over_spe=p["r"], bs_s0_over_spe_err=e3["r"],
                spe_yield=y["n_spe"], spe_gauss_yield=y["spe"], lowq_yield=y["spe_low"], pe2_yield=y["n_2pe"],
                w_spe=p["w1"], w_spe_err=e3["w1"], at_limit=",".join(lim_hit),
                pe2_over_spe=p["f"], pe2_over_spe_err=e3["f"],
