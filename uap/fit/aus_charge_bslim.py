@@ -131,7 +131,7 @@ def valley(sp, lo, hi):
 
 # ----------------------------------------------------------------------------- the fit
 def fit_charge(data, xr=(-1.0, 6.0), bw=0.02, ped_window=2.0, spe_gap=3.0, spe_up=1.0, bs_max=0.1,
-               bound=3.0, bound_frac=0.05, spe_bin=0.05):
+               bound=3.0, bound_frac=0.05, spe_bin=0.05, **_):
     data = np.asarray(data, float)
     data = data[np.isfinite(data) & (data >= xr[0]) & (data <= xr[1])]
     sp = Spectrum(data, xr, bw)
