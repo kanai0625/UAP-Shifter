@@ -407,6 +407,10 @@ def plot_final(res, sp, title, out_png):
             ax.plot(sp.x, v, color=COL[c], lw=1.2, label=LAB[c])
         tot = ped + sum(comp.values())
         ax.plot(sp.x, tot, color=COL["total"], lw=1.3, label="total")
+        st = res["steps"].get("1_ped")
+        if st:
+            core, wide = _ped2g_model(sp, st)
+            ax.plot(sp.x, core + wide, color="#9b59b6", lw=1.0, ls="--", label="pedestal 2G fit")
         ax.text(0.97, 0.95, "\n".join([
             "gain = (mu_spe - mu_c)/e = {:.4e} +- {:.1e} (stat {:.1e}, centre {:.1e})".format(
                 res["gain"], res["gain_err_total"], res["gain_err"], res["sys_centre_gain"]),
@@ -436,3 +440,59 @@ def plot_final(res, sp, title, out_png):
     fig.tight_layout()
     fig.savefig(out_png, dpi=110)
     plt.close(fig)
+    plot_final_ped2g(res, sp, title, str(out_png)[:-4] + "_ped2gtotal.png")
+
+
+def plot_final_ped2g(res, sp, title, out_png):
+    """full spectrum with the pedestal replaced by its 2-Gaussian fit (light components as fitted);
+    residuals and chi2 over the whole range, including q < mu_c"""
+    import matplotlib.pyplot as plt
+    fin, st = res["steps"].get("final"), res["steps"].get("1_ped")
+    if not (fin and st):
+        return
+    n = sp.counts
+    k = n > 0
+    core, wide = _ped2g_model(sp, st)
+    comp = fin["comp"]
+    light = sum(comp.values())
+    tot = core + wide + light
+    tot_m = fin["ped"] + light
+    c2, ndf = chi2_ndf(n, tot, 5 + 3)          # 5 light + 3 pedestal-shape parameters (s0, sw, wp)
+    lo = sp.x < fin["mu_c"]
+    c2_lo, ndf_lo = chi2_ndf(n[lo], tot[lo], 0)
+    c2_hi, ndf_hi = chi2_ndf(n[~lo], tot[~lo], 0)
+    fig, (ax, ar) = plt.subplots(2, 1, figsize=(8.5, 7.5), sharex=True, gridspec_kw=dict(height_ratios=(3, 1)))
+    ax.errorbar(sp.x[k], n[k], yerr=np.sqrt(n[k]), fmt=".", ms=2, lw=0.6, color="#0b0b0b", label="data")
+    ax.plot(sp.x, core, color="#898781", lw=1.0, label="pedestal core")
+    ax.plot(sp.x, wide, color="#9b59b6", lw=1.0, label="pedestal wide")
+    for c, v in comp.items():
+        ax.plot(sp.x, v, color=COL[c], lw=1.2, label=LAB[c])
+    ax.plot(sp.x, tot, color=COL["total"], lw=1.3, label="total (2G pedestal)")
+    ax.plot(sp.x, tot_m, color="#2a6fc2", lw=0.9, ls=":", label="total (mirrored pedestal)")
+    g = st["g"]
+    ax.text(0.97, 0.95, "\n".join([
+        "pedestal = 2G fit of the mirrored pedestal (centre {:.5f} pC)".format(st["mu_c"]),
+        "core {:.4f}  wide {:.4f} pC  w {:.5f}   ped chi2/ndf {:.0f}/{}".format(
+            g["s0"], g["sw"], g["wp"], g["chi2"], g["ndf"]),
+        "light components fixed to the fit4 result",
+        "chi2 (all q) {:.0f}/{}   q < mu_c {:.0f}/{}   q > mu_c {:.0f}/{}".format(
+            c2, ndf, c2_lo, ndf_lo, c2_hi, ndf_hi)]),
+        transform=ax.transAxes, ha="right", va="top", fontsize=8.3)
+    ok = tot > 0.5
+    ar.errorbar(sp.x[ok], (n[ok] - tot[ok]) / np.sqrt(tot[ok]), fmt=".", ms=2, color="#0b0b0b")
+    ar.axhline(0, color="#c22a2a", ls=":", lw=1)
+    ar.axvline(st["mu_c"], color="#898781", ls=":", lw=0.8)
+    ar.set_ylim(-6, 6)
+    ar.grid(True, color="#e1e0d9", lw=0.6)
+    ar.set_ylabel("(data - fit) / sqrt(fit)")
+    ax.set_yscale("log")
+    ax.set_ylim(0.5, max(n.max(), 1) * 3)
+    ax.grid(True, color="#e1e0d9", lw=0.6)
+    ax.legend(fontsize=7.5, loc="lower left", ncol=2)
+    ax.set_title(title + "   (pedestal: 2-Gaussian fit)", fontsize=10)
+    ax.set_ylabel("events / {:.4f} pC".format(sp.bw))
+    ar.set_xlabel("charge (pC)")
+    fig.tight_layout()
+    fig.savefig(out_png, dpi=110)
+    plt.close(fig)
+    res["ped2gtotal_chi2"], res["ped2gtotal_ndf"] = c2, ndf

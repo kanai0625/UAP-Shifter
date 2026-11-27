@@ -39,6 +39,7 @@ For every threshold V in --vthr (default 1.0, 1.2, ..., 3.0 mV) and ALL events (
              --model fit4  (work21): uap/fit/aus_charge_fit4.py  as fit3, pedestal centre = least left/right asymmetry,
                                     2PE = SPE (x) SPE convolution, gain = (mu_spe - mu_c)/e, centre systematics;
                                     + charge/vthr<V>mV_ped2g.png (mirrored pedestal, 1 and 2 Gaussian fits)
+                                    + charge/vthr<V>mV_ped2gtotal.png (full spectrum, pedestal = its 2G fit)
              -> <out>/charge/vthr<V>mV_steps.png, vthr<V>mV.png, all_vthr.png
   timing     delta t = PulseStartInterp(PMT) - PulseStartInterp(trigger), events with a pulse
              -> <out>/timing/delta_t_all.png (+ runners/aus_root2csv.py --kind timing per V unless --no-emg:
