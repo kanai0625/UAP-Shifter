@@ -37,6 +37,11 @@ For every threshold V in --vthr (default 1.0, 1.2, ..., 3.0 mV) and ALL events (
              events) -> <out>/summary/vthr<V>mV_valley_dt.png, vthr<V>mV_valley_dt2d.png, vthr<V>mV_dt2d_all.png,
              valley_dt_all.png, valley_prompt_fraction.png, <out>/valley_summary.csv
              (--valley-only: only these, with the existing ROOT files; no charge / EMG fit)
+  pedwin     --pedwin-only: charge in FIXED windows of the same length (60 samples), the same baseline
+             (first 40 samples), all events, PMT channel:  "light" = [PS_med - 10, PS_med + 50) (laser),
+             "pre" = [PS_med - 80, PS_med - 20) and "post" = [PS_med + 150, PS_med + 210) (no laser light);
+             each fitted in --pedwin-range (default -1,1.2 pC) with ONE pedestal Gaussian and with core + wide
+             Gaussians -> <out>/summary/pedwin_charge.png, pedwin_<window>_fit.png, <out>/pedwin_summary.csv
   Every PNG is directly in <out>/charge, <out>/timing, <out>/summary (no sub-folders).
   summary    <out>/vthr_summary.csv and <out>/summary/*.png  (gain, SPE sigma, resolution, N_BS/N_SPE,
              N_2PE/N_SPE vs Poisson, occupancy, P/V, chi2/ndf, pulse fraction, delta t peak / FWHM, TTS)
@@ -103,6 +108,114 @@ def stats_dt(dt):
     return float(c[k]), float(c[r] - c[l])
 
 
+def pedwin_study(a, wd, chans, pch, serial, point, scan, out, vlist):
+    """charge of fixed windows (laser / no laser), single vs double pedestal Gaussian"""
+    import pandas as pd
+    import matplotlib
+    matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    from uap.fit import aus_charge_p2bs as m
+
+    raw, rl, n_all = r2r.read_dat(chans[pch], a.nevent, lazy=True)
+    n = raw.shape[0]
+    (p0, p1), _ = r2r.pedestal_window(pch, rl)
+    mv = 2000.0 / 16384.0
+    pol = r2r.POLARITY.get(pch, +1)
+    d = r2r.process_channel(np.asarray(raw[:a.chunk]), pch, a.nsigma, thr_mv=max(vlist), edge=a.edge)[0]
+    ps = d["PulseStart"][np.isfinite(d["PulseStart"])]
+    P = int(round(float(np.median(ps)))) if ps.size else rl // 2
+    L = 60
+    auto = {"pre": P - 80, "light": P - 10, "post": P + 150}
+    wins = {}
+    for w in a.pedwin.replace(" ", "").split(","):
+        st = auto.get(w, None) if not w.lstrip("-").isdigit() else int(w)
+        name = w if w in auto else "s{}".format(st)
+        if st is None or st < p1 or st + L > rl:
+            log.warning("pedestal window %s = [%s, %s) outside [%d, %d) (baseline %d..%d, record %d) -> skipped",
+                        name, st, None if st is None else st + L, p1, rl, p0, p1, rl)
+            continue
+        wins[name] = st
+    log.info("PMT ch%d, record %d samples, baseline [%d, %d), laser PulseStart median %d -> windows %s (length %d)",
+             pch, rl, p0, p1, P, {k: (v, v + L) for k, v in wins.items()}, L)
+    q = {k: [] for k in wins}
+    for i in range(0, n, a.chunk):
+        adc = np.asarray(raw[i:i + a.chunk], dtype=np.float64)
+        v = pol * (adc - adc[:, p0:p1].mean(axis=1)[:, None]) * mv
+        for k, st in wins.items():
+            q[k].append(v[:, st:st + L].sum(axis=1) * DT_NS / 50.0)
+    q = {k: np.concatenate(x) for k, x in q.items()}
+
+    fr = tuple(float(x) for x in a.pedwin_range.split(","))
+    rows = []
+    for k, x in q.items():
+        sp = m.Spectrum(x, fr, a.bw)
+        xin = x[(x >= fr[0]) & (x <= fr[1])]
+        mu, sg = float(np.median(xin)), 1.4826 * float(np.median(np.abs(xin - np.median(xin))))
+        base = dict(mu0=mu, s0=sg, muw=mu + 0.5 * sg, sw=2.5 * sg, wp=0.0, n0=float(xin.size),
+                    mu1=fr[1] + 10, s1=0.5, n1=0.0, f=0.0, w1=0.0)
+        p1_, e1_, q1_ = m.minuit_fit(sp, base, ("mu0", "s0", "n0"),
+                                     dict(mu0=(mu - sg, mu + sg), s0=(0.3 * sg, 3 * sg), n0=(0, 2 * xin.size)))
+        best = None
+        for wp0, mw0, sw0 in ((0.01, mu + 1.5 * sg, 2.7 * sg), (0.05, mu, 1.5 * sg), (0.003, mu + 2 * sg, 3 * sg)):
+            st = dict(p1_, muw=mw0, sw=sw0, wp=wp0)
+            r_ = m.minuit_fit(sp, st, ("mu0", "s0", "muw", "sw", "wp", "n0"),
+                              dict(mu0=(mu - sg, mu + sg), s0=(0.3 * sg, 3 * sg), muw=(mu - 2 * sg, mu + 6 * sg),
+                                   sw=(1.2 * p1_["s0"], 8 * p1_["s0"]), wp=(0.0, 0.5), n0=(0, 2 * xin.size)))
+            if best is None or r_[2]["chi2"] < best[2]["chi2"]:
+                best = r_
+        p2_, e2_, q2_ = best
+        s4 = p1_["mu0"] + 4 * p1_["s0"]
+        row = dict(window=k, start=wins[k], stop=wins[k] + L, n_events=int(x.size), n_in_range=int(xin.size),
+                   single_mu=p1_["mu0"], single_sigma=p1_["s0"], single_chi2=q1_["chi2"], single_ndf=q1_["ndf"],
+                   double_core_mu=p2_["mu0"], double_core_sigma=p2_["s0"], double_wide_mu=p2_["muw"],
+                   double_wide_mu_err=e2_["muw"], double_wide_sigma=p2_["sw"], double_wide_sigma_err=e2_["sw"],
+                   double_w=p2_["wp"], double_w_err=e2_["wp"], double_n_wide=p2_["wp"] * p2_["n0"],
+                   double_chi2=q2_["chi2"], double_ndf=q2_["ndf"], delta_chi2=q1_["chi2"] - q2_["chi2"],
+                   n_above_4sigma_to_1p4=int(np.sum((x > s4) & (x <= 1.4))), n_above_1p4=int(np.sum(x > 1.4)),
+                   frac_above_4sigma_to_1p4=float(np.mean((x > s4) & (x <= 1.4))))
+        rows.append(row)
+        log.info("[pedwin %-5s] [%d,%d) single: mu %.4f s %.4f chi2/ndf %.0f/%d | double: core %.4f/%.4f wide %.3f/%.3f "
+                 "w %.4f (%.0f ev) chi2/ndf %.0f/%d | events %.3f..1.4 pC: %d, >1.4 pC: %d", k, wins[k], wins[k] + L,
+                 p1_["mu0"], p1_["s0"], q1_["chi2"], q1_["ndf"], p2_["mu0"], p2_["s0"], p2_["muw"], p2_["sw"], p2_["wp"],
+                 row["double_n_wide"], q2_["chi2"], q2_["ndf"], s4, row["n_above_4sigma_to_1p4"], row["n_above_1p4"])
+        fig, axs = plt.subplots(2, 2, figsize=(13, 8), sharex=True, gridspec_kw=dict(height_ratios=(3, 1)))
+        for j, (pp, qq, lab) in enumerate(((p1_, q1_, "single pedestal Gaussian"), (p2_, q2_, "core + wide Gaussian"))):
+            ax, ar = axs[0, j], axs[1, j]
+            m.draw(ax, sp, dict(p=pp, q=qq), "1_ped", text=False)
+            ax.set_title("{}  [{}, {})  {}".format(k, wins[k], wins[k] + L, lab), fontsize=10, loc="left")
+            ax.text(0.97, 0.95, "core {:.4f}/{:.4f} pC\nwide {:.3f}/{:.3f} pC  w {:.4f}\nchi2/ndf {:.0f}/{}".format(
+                pp["mu0"], pp["s0"], pp["muw"], pp["sw"], pp["wp"], qq["chi2"], qq["ndf"]) if j else
+                "mu {:.4f}  sigma {:.4f} pC\nchi2/ndf {:.0f}/{}".format(pp["mu0"], pp["s0"], qq["chi2"], qq["ndf"]),
+                transform=ax.transAxes, ha="right", va="top", fontsize=9)
+            m.residual(ar, sp, dict(p=pp, q=qq))
+            ar.set_xlabel("charge (pC)")
+        fig.suptitle("{}  {}  {}   pedestal window {} ({} events)".format(serial, point, scan, k, x.size), fontsize=12)
+        fig.tight_layout(rect=(0, 0, 1, 0.96))
+        fig.savefig(out / "summary" / "pedwin_{}_fit.png".format(k), dpi=110)
+        plt.close(fig)
+
+    df = pd.DataFrame(rows)
+    df.insert(0, "point", point)
+    df.insert(0, "serial", serial)
+    df.insert(0, "scan", scan)
+    df.to_csv(out / "pedwin_summary.csv", index=False)
+    fig, ax = plt.subplots(figsize=(9, 5.5))
+    cols = {"pre": "#2a78d6", "light": "#c22a2a", "post": "#1baa6b"}
+    for k, x in q.items():
+        ax.hist(x, bins=np.arange(-1.0, 6.0 + a.bw, a.bw), histtype="step", lw=1.2, color=cols.get(k, "#898781"),
+                label="{} [{}, {})".format(k, wins[k], wins[k] + L))
+    ax.set_yscale("log")
+    ax.set_xlabel("charge in the window (pC)")
+    ax.set_ylabel("events / {:g} pC".format(a.bw))
+    ax.set_title("{}  {}  {}   fixed windows, same baseline".format(serial, point, scan), fontsize=10)
+    ax.legend(fontsize=9)
+    ax.grid(True, color="#e1e0d9", lw=0.6)
+    fig.tight_layout()
+    fig.savefig(out / "summary" / "pedwin_charge.png", dpi=110)
+    plt.close(fig)
+    log.info("-> %s", out / "pedwin_summary.csv")
+
+
 def main():
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--input-dir", required=True, help=".../wavesave_thetaX_phiY")
@@ -135,6 +248,11 @@ def main():
     ap.add_argument("--pmt-twin", type=float, default=100.0)
     ap.add_argument("--reuse-root", action="store_true", help="use existing ROOT files in <out>/root/")
     ap.add_argument("--valley", default="0.4,1.0", help="valley charge range LO,HI [pC] for the delta t plots")
+    ap.add_argument("--pedwin-only", action="store_true",
+                    help="only the pedestal-window study (raw data, no ROOT / charge fit), see above")
+    ap.add_argument("--pedwin", default="pre,light,post",
+                    help="windows: pre, light, post or start samples (comma separated), length 60 samples")
+    ap.add_argument("--pedwin-range", default="-1,1.2", help="fit range [pC] of the pedestal-window fits")
     ap.add_argument("--valley-only", action="store_true",
                     help="only the valley delta t plots (existing ROOT files, no charge / EMG fit)")
     a = ap.parse_args()
@@ -159,6 +277,11 @@ def main():
     pch = pmt_channel(wd, chans, a.pmt_ch)
     log.info("%s / %s / %s  PMT ch%d  thresholds %s mV  events %s  -> %s", scan, serial, point, pch, vlist,
              a.nevent or "all", out)
+
+    if a.pedwin_only:
+        pedwin_study(a, wd, chans, pch, serial, point, scan, out, vlist)
+        print("VTHR_STUDY_DONE", out)
+        return
 
     # ---------------------------------------------------------------- raw2root, every threshold
     roots = {v: out / "root" / vtag(v) / "output_{}.root".format(point) for v in vlist}
