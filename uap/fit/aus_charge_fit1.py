@@ -110,6 +110,12 @@ def fit_charge(data, xr=(-1.0, 6.0), bw=0.02, pedshape=None, ped_hi=1.0, spe_gap
              "(%.3f..%.3f pC, chi2/ndf %.0f/%d)", p["mu0"], p["s0"], p["muw"], p["sw"], p["n0"], e1["n0"], p["wp"],
              e1["wp"], q1["range"][0], q1["range"][1], c2, ndf)
 
+    return spe_stage(sp, data, p, e1, q1, res, xr, spe_gap, spe_bin, w_max, N)
+
+
+def spe_stage(sp, data, p, e1, q1, res, xr, spe_gap, spe_bin, w_max, N):
+    """step 2 (shared by fit1 / fit2): SPE + BS + 2PE on data - pedestal, results"""
+    from iminuit import Minuit
     # ---- 2 SPE on data - pedestal, chi2 with the data variance
     resid = sp.counts - sum(ped_comp(sp, p).values())
     var = np.maximum(sp.counts, 1.0)

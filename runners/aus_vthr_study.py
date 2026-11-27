@@ -31,6 +31,8 @@ For every threshold V in --vthr (default 1.0, 1.2, ..., 3.0 mV) and ALL events (
                                     + N_spe[(1-w_spe) G + w_spe BS] + N_2pe G
              --model fit1  (work18): uap/fit/aus_charge_fit1.py  pedestal shape from the pedestal window (core + wide),
                                     N_ped, w_ped fitted; SPE G + BS + 2PE on data - pedestal (chi2, data variance)
+             --model fit2  (work19): uap/fit/aus_charge_fit2.py  pedestal core + wide fitted on [-1, 0] pC only and
+                                    extrapolated; SPE G + BS + 2PE on data - pedestal; + charge/vthr<V>mV_pedneg.png
              -> <out>/charge/vthr<V>mV_steps.png, vthr<V>mV.png, all_vthr.png
   timing     delta t = PulseStartInterp(PMT) - PulseStartInterp(trigger), events with a pulse
              -> <out>/timing/delta_t_all.png (+ runners/aus_root2csv.py --kind timing per V unless --no-emg:
@@ -235,7 +237,7 @@ def main():
     ap.add_argument("--chunk", type=int, default=20000)
     ap.add_argument("--xr", default="-1,6", help="charge fit range [pC]")
     ap.add_argument("--bw", type=float, default=0.02, help="charge fit bin width [pC]")
-    ap.add_argument("--model", choices=["bslim", "bs3", "emg", "lowq", "ped2", "ebs", "wbs", "p2bs", "fit1"], default="bslim",
+    ap.add_argument("--model", choices=["bslim", "bs3", "emg", "lowq", "ped2", "ebs", "wbs", "p2bs", "fit1", "fit2"], default="bslim",
                     help="bslim: one BS, 4 steps (work9);  bs3: three BS components, 3 steps (work10);  "
                          "emg: EMG peaks (positive tails) + BS SPE-ped, 3 steps (work11);  "
                          "lowq: Gaussian peaks + low-charge EMG parts of SPE / 2PE, w <= --bs-max (work12);  "
@@ -244,7 +246,11 @@ def main():
                          "wbs: pedestal + SPE (Gaussian + BS part, w_spe <= --w-max) + 2PE (work15);  "
                          "p2bs: pedestal core + wide + SPE (Gaussian + BS part, w_spe <= --w-max) + 2PE (work16);  "
                          "fit1: pedestal shape (core + wide) from the pedestal window, N_ped / w_ped fitted, "
-                         "SPE + BS + 2PE on data - pedestal (work18)")
+                         "SPE + BS + 2PE on data - pedestal (work18);  "
+                         "fit2: pedestal core + wide fitted on the negative side only (q < --fit2-neg-hi), "
+                         "extrapolated, SPE + BS + 2PE on data - pedestal (work19)")
+    ap.add_argument("--fit2-neg-hi", type=float, default=0.0, help="fit2: pedestal fitted for q < this [pC] (default 0)")
+    ap.add_argument("--fit2-tie-mu", action="store_true", help="fit2: mu_wide = mu_core (5 pedestal parameters)")
     ap.add_argument("--pedshape-csv", default=None,
                     help="fit1: pedwin_summary.csv with the pedestal shape (row --pedshape-window); "
                          "default: made now from the raw data -> <out>/pedwin_summary.csv")
@@ -468,7 +474,8 @@ def main():
                                                                                   a.model)
         res, sp = bsl.fit_charge(q, xr=xr, bw=a.bw, spe_gap=a.spe_gap, spe_up=a.spe_up, bs_max=a.bs_max,
                                  w_max=a.w_max,
-                                 **(dict(pedshape=pedshape, ped_hi=a.fit1_ped_hi) if a.model == "fit1" else {}))
+                                 **(dict(pedshape=pedshape, ped_hi=a.fit1_ped_hi) if a.model == "fit1" else {}),
+                                 **(dict(neg_hi=a.fit2_neg_hi, tie_mu=a.fit2_tie_mu) if a.model == "fit2" else {}))
         bsl.plot_steps(res, sp, title, out / "charge" / "{}_steps.png".format(vtag(v)))
         bsl.plot_final(res, sp, title, out / "charge" / "{}.png".format(vtag(v)))
         row = {"vthr_mV": v, "pulse_fraction": float(np.mean(tp["HasPulse"] > 0))}
