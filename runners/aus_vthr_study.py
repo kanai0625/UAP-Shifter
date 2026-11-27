@@ -41,6 +41,7 @@ For every threshold V in --vthr (default 1.0, 1.2, ..., 3.0 mV) and ALL events (
                                     + charge/vthr<V>mV_ped2g.png (mirrored pedestal, 1 and 2 Gaussian fits)
                                     + charge/vthr<V>mV_ped2gtotal.png (full spectrum, pedestal = its 2G fit)
              -> <out>/charge/vthr<V>mV_steps.png, vthr<V>mV.png, all_vthr.png
+                                    (fit4: all_vthr_mirror.png and all_vthr_fit.png instead of all_vthr.png)
   timing     delta t = PulseStartInterp(PMT) - PulseStartInterp(trigger), events with a pulse
              -> <out>/timing/delta_t_all.png (+ runners/aus_root2csv.py --kind timing per V unless --no-emg:
                 CSV / logs in <out>/emg/vthr<V>mV/, its PNGs copied to <out>/timing/vthr<V>mV_<name>.png)
@@ -684,18 +685,27 @@ def main():
         plt.close(fig)
 
     # all final charge fits on one page
-    try:
-        from PIL import Image
-        ims = [Image.open(out / "charge" / "{}.png".format(vtag(v))) for v in vlist]
-        w, h = ims[0].size
-        nc = 4
-        nr = -(-len(ims) // nc)
-        sheet = Image.new("RGB", (w * nc, h * nr), "white")
-        for i, im in enumerate(ims):
-            sheet.paste(im.convert("RGB"), ((i % nc) * w, (i // nc) * h))
-        sheet.save(out / "charge" / "all_vthr.png")
-    except Exception as exc:
-        log.warning("all_vthr.png: %s", exc)
+    #   fit4: all_vthr_mirror.png (pedestal = mirrored data) and all_vthr_fit.png (pedestal = its 2G fit)
+    sheets = {"all_vthr.png": "{}.png"}
+    if a.model == "fit4":
+        sheets = {"all_vthr_mirror.png": "{}.png", "all_vthr_fit.png": "{}_ped2gtotal.png"}
+        old_sheet = out / "charge" / "all_vthr.png"
+        if old_sheet.exists():
+            old_sheet.unlink()
+    for name, pat in sheets.items():
+        try:
+            from PIL import Image
+            ims = [Image.open(out / "charge" / pat.format(vtag(v))) for v in vlist
+                   if (out / "charge" / pat.format(vtag(v))).exists()]
+            w, h = ims[0].size
+            nc = 4
+            nr = -(-len(ims) // nc)
+            sheet = Image.new("RGB", (w * nc, h * nr), "white")
+            for i, im in enumerate(ims):
+                sheet.paste(im.convert("RGB"), ((i % nc) * w, (i // nc) * h))
+            sheet.save(out / "charge" / name)
+        except Exception as exc:
+            log.warning("%s: %s", name, exc)
     log.info("-> %s", out / "vthr_summary.csv")
     print("VTHR_STUDY_DONE", out)
 
