@@ -29,6 +29,8 @@ For every threshold V in --vthr (default 1.0, 1.2, ..., 3.0 mV) and ALL events (
                                     w_spe <= --w-max; 1 pedestal -> 2 SPE + 2PE -> 3 + BS part, all free
              --model p2bs  (work16): uap/fit/aus_charge_p2bs.py  N_ped[(1-w_ped) G + w_ped G_wide]
                                     + N_spe[(1-w_spe) G + w_spe BS] + N_2pe G
+             --model fit1  (work18): uap/fit/aus_charge_fit1.py  pedestal shape from the pedestal window (core + wide),
+                                    N_ped, w_ped fitted; SPE G + BS + 2PE on data - pedestal (chi2, data variance)
              -> <out>/charge/vthr<V>mV_steps.png, vthr<V>mV.png, all_vthr.png
   timing     delta t = PulseStartInterp(PMT) - PulseStartInterp(trigger), events with a pulse
              -> <out>/timing/delta_t_all.png (+ runners/aus_root2csv.py --kind timing per V unless --no-emg:
@@ -214,6 +216,7 @@ def pedwin_study(a, wd, chans, pch, serial, point, scan, out, vlist):
     fig.savefig(out / "summary" / "pedwin_charge.png", dpi=110)
     plt.close(fig)
     log.info("-> %s", out / "pedwin_summary.csv")
+    return rows
 
 
 def main():
@@ -232,14 +235,22 @@ def main():
     ap.add_argument("--chunk", type=int, default=20000)
     ap.add_argument("--xr", default="-1,6", help="charge fit range [pC]")
     ap.add_argument("--bw", type=float, default=0.02, help="charge fit bin width [pC]")
-    ap.add_argument("--model", choices=["bslim", "bs3", "emg", "lowq", "ped2", "ebs", "wbs", "p2bs"], default="bslim",
+    ap.add_argument("--model", choices=["bslim", "bs3", "emg", "lowq", "ped2", "ebs", "wbs", "p2bs", "fit1"], default="bslim",
                     help="bslim: one BS, 4 steps (work9);  bs3: three BS components, 3 steps (work10);  "
                          "emg: EMG peaks (positive tails) + BS SPE-ped, 3 steps (work11);  "
                          "lowq: Gaussian peaks + low-charge EMG parts of SPE / 2PE, w <= --bs-max (work12);  "
                          "ped2: pedestal core + wide Gaussian, SPE + low-charge EMG (w_spe <= --bs-max), 2PE (work13);  "
                          "ebs: pedestal + SPE (Gaussian + low-charge EMG, w_spe <= --w-max) + 2PE + BS (N_s0/N_spe <= --bs-max) (work14);  "
                          "wbs: pedestal + SPE (Gaussian + BS part, w_spe <= --w-max) + 2PE (work15);  "
-                         "p2bs: pedestal core + wide + SPE (Gaussian + BS part, w_spe <= --w-max) + 2PE (work16)")
+                         "p2bs: pedestal core + wide + SPE (Gaussian + BS part, w_spe <= --w-max) + 2PE (work16);  "
+                         "fit1: pedestal shape (core + wide) from the pedestal window, N_ped / w_ped fitted, "
+                         "SPE + BS + 2PE on data - pedestal (work18)")
+    ap.add_argument("--pedshape-csv", default=None,
+                    help="fit1: pedwin_summary.csv with the pedestal shape (row --pedshape-window); "
+                         "default: made now from the raw data -> <out>/pedwin_summary.csv")
+    ap.add_argument("--pedshape-window", default="pre", help="fit1: pedestal window of the shape (default pre)")
+    ap.add_argument("--fit1-ped-hi", type=float, default=1.0,
+                    help="fit1: N_ped / w_ped fitted from the range start to mu_core + N sigma_core (default 1)")
     ap.add_argument("--w-max", type=float, default=0.1, help="ebs, wbs, p2bs: upper limit of w_spe (0.999 = none)")
     ap.add_argument("--bs-max", type=float, default=0.1, help="upper limit of every N_BS / N_peak ratio")
     ap.add_argument("--spe-gap", type=float, default=3.0, help="SPE start searched above ped + N sigma")
@@ -282,6 +293,22 @@ def main():
         pedwin_study(a, wd, chans, pch, serial, point, scan, out, vlist)
         print("VTHR_STUDY_DONE", out)
         return
+    pedshape = None
+    if a.model == "fit1" and not a.valley_only:
+        import pandas as pd
+        if a.pedshape_csv:
+            prow = pd.read_csv(a.pedshape_csv)
+            prow = prow[prow["window"] == a.pedshape_window].iloc[0].to_dict()
+        else:
+            a.pedwin = a.pedshape_window
+            prow = [r for r in pedwin_study(a, wd, chans, pch, serial, point, scan, out, vlist)
+                    if r["window"] == a.pedshape_window][0]
+        pedshape = dict(mu_core=float(prow["double_core_mu"]), sigma_core=float(prow["double_core_sigma"]),
+                        mu_wide=float(prow["double_wide_mu"]), sigma_wide=float(prow["double_wide_sigma"]),
+                        w=float(prow["double_w"]))
+        log.info("fit1: pedestal shape from window %s [%s, %s): core %.4f/%.4f wide %.4f/%.4f (w %.5f)",
+                 a.pedshape_window, prow.get("start"), prow.get("stop"), pedshape["mu_core"], pedshape["sigma_core"],
+                 pedshape["mu_wide"], pedshape["sigma_wide"], pedshape["w"])
 
     # ---------------------------------------------------------------- raw2root, every threshold
     roots = {v: out / "root" / vtag(v) / "output_{}.root".format(point) for v in vlist}
@@ -440,7 +467,8 @@ def main():
         title = "{}  {}  {}  fixed threshold {:.1f} mV  ({} events, {})".format(serial, point, scan, v, q.size,
                                                                                   a.model)
         res, sp = bsl.fit_charge(q, xr=xr, bw=a.bw, spe_gap=a.spe_gap, spe_up=a.spe_up, bs_max=a.bs_max,
-                                 w_max=a.w_max)
+                                 w_max=a.w_max,
+                                 **(dict(pedshape=pedshape, ped_hi=a.fit1_ped_hi) if a.model == "fit1" else {}))
         bsl.plot_steps(res, sp, title, out / "charge" / "{}_steps.png".format(vtag(v)))
         bsl.plot_final(res, sp, title, out / "charge" / "{}.png".format(vtag(v)))
         row = {"vthr_mV": v, "pulse_fraction": float(np.mean(tp["HasPulse"] > 0))}
