@@ -91,8 +91,61 @@ def align(lo, hi, bw, on=True):
     return (lo2, lo2 + nb * nq * QQ), nq * QQ
 
 
+PTAG = False      # --production: 1.6 mV -> "vthr1p6mV" (no "." in file names)
+PREFIX = ""       # --production: every PNG name starts with "<point>_"
+
+
 def vtag(v):
-    return "vthr{:.1f}mV".format(v)
+    t = "vthr{:.1f}mV".format(v)
+    return t.replace(".", "p") if PTAG else t
+
+
+def fn(name):
+    """PNG / file name in the output folders (production: point prefix)"""
+    return PREFIX + name
+
+
+def make_vthr_roots(chans, pch, vlist, roots, nevent=0, nsigma=2.2, chunk=20000, edge="max", nohit_ps=None):
+    """raw waveN.dat -> one ROOT file per fixed PMT threshold (same branches as aus_raw2root.py):
+    PMT PulseStart = rising edge of the largest pulse above V mV, charge window [PS - 10, PS + 50);
+    events without a crossing: window at nohit_ps (default: median PulseStart at the largest V), HasPulse = 0.
+    Other channels (trigger, SiPM, other PMT): NSIGMA x baseline sigma as in aus_raw2root.py.
+    Returns {V: fraction of events with a pulse}, nohit_ps."""
+    import uproot
+    t0 = time.time()
+    raw = {}
+    for ch, p in chans.items():
+        raw[ch], rl, n_all = r2r.read_dat(p, nevent, lazy=True)
+        log.info("ch%d: %s  %d events (file %d), record %d samples", ch, p.name, raw[ch].shape[0], n_all, rl)
+    n = min(x.shape[0] for x in raw.values())
+    chunks = range(0, n, chunk)
+
+    def run(ch, **kw):
+        parts = [r2r.process_channel(np.asarray(raw[ch][i:i + chunk]), ch, nsigma, **kw)[0] for i in chunks]
+        return {k: np.concatenate([q[k] for q in parts])[:n] for k in parts[0]}
+
+    other = {ch: run(ch) for ch in chans if ch != pch}       # trigger, SiPM, other PMT: as before
+    nohit = nohit_ps
+    if nohit is None:
+        d = r2r.process_channel(np.asarray(raw[pch][:chunk]), pch, nsigma, thr_mv=max(vlist), edge=edge)[0]
+        ps = d["PulseStart"][np.isfinite(d["PulseStart"])]
+        nohit = float(np.median(ps)) if ps.size else 100.0
+    log.info("events without a pulse: charge window at PulseStart = %.0f samples (%.0f ns)", nohit, nohit * DT_NS)
+    frac = {}
+    for v in vlist:
+        d = run(pch, thr_mv=v, edge=edge, nohit_ps=int(round(nohit)))
+        Path(roots[v]).parent.mkdir(parents=True, exist_ok=True)
+        tmp = Path(str(roots[v]) + ".part")
+        with uproot.recreate(str(tmp)) as f:
+            for ch, dd in sorted({**other, pch: d}.items()):
+                dd = {k: np.asarray(x, dtype=np.float64) for k, x in dd.items()}
+                t = f.mktree("Tree_CH{}".format(ch), {k: np.float64 for k in dd})
+                t.extend(dd)
+        tmp.replace(roots[v])                                  # complete file only
+        frac[v] = float(np.mean(d["HasPulse"] > 0))
+        log.info("V = %.1f mV: pulse found in %.2f %% of the events -> %s  (%.0f s)", v, 100 * frac[v], roots[v],
+                 time.time() - t0)
+    return frac, nohit
 
 
 def pmt_channel(input_dir, chans, given):
@@ -244,7 +297,7 @@ def pedwin_study(a, wd, chans, pch, serial, point, scan, out, vlist):
         lim = max(5 * np.sqrt(np.median(np.maximum(qs.counts[rmask & (qs.x < 1.4)], 1))), 20)
         ar.set_ylim(-lim, lim)
         fig.tight_layout()
-        fig.savefig(out / "summary" / "pedwin_{}_mirror.png".format(k), dpi=110)
+        fig.savefig(out / "summary" / fn("pedwin_{}_mirror.png".format(k)), dpi=110)
         plt.close(fig)
         rows.append(row)
         log.info("[pedwin %-5s] [%d,%d) single: mu %.4f s %.4f chi2/ndf %.0f/%d | double: core %.4f/%.4f wide %.3f/%.3f "
@@ -264,7 +317,7 @@ def pedwin_study(a, wd, chans, pch, serial, point, scan, out, vlist):
             ar.set_xlabel("charge (pC)")
         fig.suptitle("{}  {}  {}   pedestal window {} ({} events)".format(serial, point, scan, k, x.size), fontsize=12)
         fig.tight_layout(rect=(0, 0, 1, 0.96))
-        fig.savefig(out / "summary" / "pedwin_{}_fit.png".format(k), dpi=110)
+        fig.savefig(out / "summary" / fn("pedwin_{}_fit.png".format(k)), dpi=110)
         plt.close(fig)
 
     df = pd.DataFrame(rows)
@@ -284,7 +337,7 @@ def pedwin_study(a, wd, chans, pch, serial, point, scan, out, vlist):
     ax.legend(fontsize=9)
     ax.grid(True, color="#e1e0d9", lw=0.6)
     fig.tight_layout()
-    fig.savefig(out / "summary" / "pedwin_charge.png", dpi=110)
+    fig.savefig(out / "summary" / fn("pedwin_charge.png"), dpi=110)
     plt.close(fig)
     log.info("-> %s", out / "pedwin_summary.csv")
     return rows
@@ -347,9 +400,19 @@ def main():
     ap.add_argument("--pedwin", default="pre,light,post",
                     help="windows: pre, light, post or start samples (comma separated), length 60 samples")
     ap.add_argument("--pedwin-range", default="-1,1.2", help="fit range [pC] of the pedestal-window fits")
+    ap.add_argument("--production", action="store_true",
+                    help="automatic analysis: existing ROOT files only (--root-template), thresholds as 1p6mV, "
+                         "PNG names <point>_..., no plots with the threshold on the x axis")
+    ap.add_argument("--root-template", default=None,
+                    help="ROOT file per threshold, e.g. <pmt-dir>/outputs_{tag}/output_{point}.root "
+                         "({tag} = vthr1p6mV with --production)")
     ap.add_argument("--valley-only", action="store_true",
                     help="only the valley delta t plots (existing ROOT files, no charge / EMG fit)")
     a = ap.parse_args()
+    global PTAG, PREFIX
+    if a.production:
+        PTAG = True
+        a.reuse_root = True
 
     import uproot
     import pandas as pd
@@ -361,10 +424,12 @@ def main():
     vlist = [float(x) for x in a.vthr.replace(" ", "").split(",") if x]
     wd = Path(a.input_dir)
     point = wd.name.replace("wavesave_", "")
+    if a.production:
+        PREFIX = point + "_"
     serial = a.serial or wd.parent.name
     scan = wd.parent.parent.name
     out = Path(a.out).resolve()
-    for d in ("root", "charge", "timing", "summary", "emg"):
+    for d in (("charge", "timing", "summary", "emg") if a.production else ("root", "charge", "timing", "summary", "emg")):
         (out / d).mkdir(parents=True, exist_ok=True)
     xr, a.bw = align(*(float(x) for x in a.xr.split(",")), a.bw, not a.no_align)
     log.info("charge histograms: %.5f .. %.5f pC, bin %.6f pC (%s)", xr[0], xr[1], a.bw,
@@ -397,41 +462,17 @@ def main():
 
     # ---------------------------------------------------------------- raw2root, every threshold
     roots = {v: out / "root" / vtag(v) / "output_{}.root".format(point) for v in vlist}
+    if a.root_template:
+        roots = {v: Path(a.root_template.format(tag=vtag(v), point=point)) for v in vlist}
     if a.valley_only:
         a.reuse_root = True
         missing = [str(p) for p in roots.values() if not p.exists()]
         if missing:
             sys.exit("--valley-only: ROOT file(s) missing: " + ", ".join(missing))
+    if a.production and not all(p.exists() for p in roots.values()):
+        sys.exit("--production: ROOT file(s) missing: " + ", ".join(str(p) for p in roots.values() if not p.exists()))
     if not (a.reuse_root and all(p.exists() for p in roots.values())):
-        t0 = time.time()
-        raw = {}
-        for ch, p in chans.items():
-            raw[ch], rl, n_all = r2r.read_dat(p, a.nevent, lazy=True)
-            log.info("ch%d: %s  %d events (file %d), record %d samples", ch, p.name, raw[ch].shape[0], n_all, rl)
-        n = min(x.shape[0] for x in raw.values())
-        chunks = range(0, n, a.chunk)
-
-        def run(ch, **kw):
-            parts = [r2r.process_channel(np.asarray(raw[ch][i:i + a.chunk]), ch, a.nsigma, **kw)[0] for i in chunks]
-            return {k: np.concatenate([q[k] for q in parts])[:n] for k in parts[0]}
-
-        other = {ch: run(ch) for ch in chans if ch != pch}       # trigger, SiPM, other PMT: as before
-        nohit = a.nohit_ps
-        if nohit is None:
-            d = r2r.process_channel(np.asarray(raw[pch][:a.chunk]), pch, a.nsigma, thr_mv=max(vlist), edge=a.edge)[0]
-            ps = d["PulseStart"][np.isfinite(d["PulseStart"])]
-            nohit = float(np.median(ps)) if ps.size else 100.0
-        log.info("events without a pulse: charge window at PulseStart = %.0f samples (%.0f ns)", nohit, nohit * DT_NS)
-        for v in vlist:
-            d = run(pch, thr_mv=v, edge=a.edge, nohit_ps=int(round(nohit)))
-            roots[v].parent.mkdir(parents=True, exist_ok=True)
-            with uproot.recreate(str(roots[v])) as f:
-                for ch, dd in sorted({**other, pch: d}.items()):
-                    dd = {k: np.asarray(x, dtype=np.float64) for k, x in dd.items()}
-                    t = f.mktree("Tree_CH{}".format(ch), {k: np.float64 for k in dd})
-                    t.extend(dd)
-            log.info("V = %.1f mV: pulse found in %.2f %% of the events -> %s  (%.0f s)", v,
-                     100 * np.mean(d["HasPulse"] > 0), roots[v], time.time() - t0)
+        make_vthr_roots(chans, pch, vlist, roots, a.nevent, a.nsigma, a.chunk, a.edge, a.nohit_ps)
 
     # ---------------------------------------------------------------- valley events: delta t
     vlo, vhi = (float(x) for x in a.valley.split(","))
@@ -473,7 +514,7 @@ def main():
         ax.legend(loc="upper left", fontsize=8)
         ax.grid(True, color="#e1e0d9", lw=0.6)
         fig.tight_layout()
-        fig.savefig(out / "summary" / "{}_valley_dt.png".format(vtag(v)), dpi=110)
+        fig.savefig(out / "summary" / fn("{}_valley_dt.png".format(vtag(v))), dpi=110)
         plt.close(fig)
         # 2D: valley only, and the whole charge range
         from matplotlib.colors import LogNorm
@@ -494,7 +535,7 @@ def main():
             ax.set_title(tag + ("   valley {:g}-{:g} pC".format(vlo, vhi) if stem == "valley_dt2d" else
                                 "   all events with a pulse"), fontsize=10)
             fig.tight_layout()
-            fig.savefig(out / "summary" / "{}_{}.png".format(vtag(v), stem), dpi=110)
+            fig.savefig(out / "summary" / fn("{}_{}.png".format(vtag(v), stem)), dpi=110)
             plt.close(fig)
 
     def valley_summary():
@@ -504,20 +545,21 @@ def main():
         vd.insert(0, "point", point)
         vd.insert(0, "serial", serial)
         vd.insert(0, "scan", scan)
-        vd.to_csv(out / "valley_summary.csv", index=False)
-        fig, ax = plt.subplots(figsize=(7.5, 4.8))
-        ax.plot(vd["vthr_mV"], vd["valley_prompt_fraction"], "o-", color="#2a78d6", label="in the prompt window")
-        ax.plot(vd["vthr_mV"], vd["valley_n_nopulse"] / vd["valley_n"].clip(lower=1), "s--", color="#898781",
-                label="without a pulse (HasPulse = 0)")
-        ax.set_xlabel("fixed PulseStart threshold (mV)")
-        ax.set_ylabel("fraction of the valley events ({:g}-{:g} pC)".format(vlo, vhi))
-        ax.set_ylim(0, 1.05)
-        ax.legend(fontsize=9)
-        ax.grid(True, color="#e1e0d9", lw=0.6)
-        ax.set_title("{}  {}  {}".format(serial, point, scan), fontsize=10)
-        fig.tight_layout()
-        fig.savefig(out / "summary" / "valley_prompt_fraction.png", dpi=110)
-        plt.close(fig)
+        vd.to_csv(out / fn("valley_summary.csv"), index=False)
+        if not a.production:                    # no plots with the threshold on the x axis
+            fig, ax = plt.subplots(figsize=(7.5, 4.8))
+            ax.plot(vd["vthr_mV"], vd["valley_prompt_fraction"], "o-", color="#2a78d6", label="in the prompt window")
+            ax.plot(vd["vthr_mV"], vd["valley_n_nopulse"] / vd["valley_n"].clip(lower=1), "s--", color="#898781",
+                    label="without a pulse (HasPulse = 0)")
+            ax.set_xlabel("fixed PulseStart threshold (mV)")
+            ax.set_ylabel("fraction of the valley events ({:g}-{:g} pC)".format(vlo, vhi))
+            ax.set_ylim(0, 1.05)
+            ax.legend(fontsize=9)
+            ax.grid(True, color="#e1e0d9", lw=0.6)
+            ax.set_title("{}  {}  {}".format(serial, point, scan), fontsize=10)
+            fig.tight_layout()
+            fig.savefig(out / "summary" / "valley_prompt_fraction.png", dpi=110)
+            plt.close(fig)
         fig, ax = plt.subplots(figsize=(9, 5.5))
         cmap = matplotlib.colormaps["viridis"]
         alls = np.concatenate([x for x in vdts.values() if x.size]) if any(x.size for x in vdts.values()) else np.zeros(1)
@@ -532,7 +574,7 @@ def main():
         ax.legend(fontsize=8, ncol=2)
         ax.grid(True, color="#e1e0d9", lw=0.6)
         fig.tight_layout()
-        fig.savefig(out / "summary" / "valley_dt_all.png", dpi=110)
+        fig.savefig(out / "summary" / fn("valley_dt_all.png"), dpi=110)
         plt.close(fig)
 
     # ---------------------------------------------------------------- charge fit + timing per threshold
@@ -555,8 +597,8 @@ def main():
                                  w_max=a.w_max,
                                  **(dict(pedshape=pedshape, ped_hi=a.fit1_ped_hi) if a.model == "fit1" else {}),
                                  **(dict(neg_hi=a.fit2_neg_hi, tie_mu=a.fit2_tie_mu) if a.model == "fit2" else {}))
-        bsl.plot_steps(res, sp, title, out / "charge" / "{}_steps.png".format(vtag(v)))
-        bsl.plot_final(res, sp, title, out / "charge" / "{}.png".format(vtag(v)))
+        bsl.plot_steps(res, sp, title, out / "charge" / fn("{}_steps.png".format(vtag(v))))
+        bsl.plot_final(res, sp, title, out / "charge" / fn("{}.png".format(vtag(v))))
         row = {"vthr_mV": v, "pulse_fraction": float(np.mean(tp["HasPulse"] > 0))}
         row.update({k: res[k] for k in res if k not in ("steps", "xr")})
         if tt is not None:
@@ -565,7 +607,7 @@ def main():
             dts[v] = dt
             row["dt_peak_ns"], row["dt_fwhm_ns"] = stats_dt(dt)
         if not a.no_emg:
-            tdir = out / "emg" / vtag(v)
+            tdir = out / "emg" / (PREFIX + vtag(v))
             cmd = [sys.executable, str(HERE / "aus_root2csv.py"), "--kind", "timing", "--root", str(roots[v]),
                    "--serial", serial, "--pmt-ch", str(pch), "--pmt-twin", str(a.pmt_twin), "--out", str(tdir)]
             tdir.mkdir(parents=True, exist_ok=True)
@@ -573,7 +615,7 @@ def main():
                 rc = subprocess.call(cmd, stdout=lf, stderr=subprocess.STDOUT)
             csv = tdir / "csv" / "aus_results.csv"
             for png in sorted(tdir.rglob("*.png")):                 # flat: <out>/timing/vthr<V>mV_<name>.png
-                shutil.copy2(png, out / "timing" / "{}_{}".format(vtag(v), png.name))
+                shutil.copy2(png, out / "timing" / fn("{}_{}".format(vtag(v), png.name)))
             if rc == 0 and csv.exists():
                 t = pd.read_csv(csv).iloc[-1]
                 for c in ("mu", "mu_err", "FWHM_signal", "FWHM", "sig_yield", "sig_err", "late_fraction"):
@@ -596,10 +638,12 @@ def main():
     df.insert(0, "point", point)
     df.insert(0, "serial", serial)
     df.insert(0, "scan", scan)
-    df.to_csv(out / "vthr_summary.csv", index=False)
+    df.to_csv(out / fn("vthr_summary.csv"), index=False)
 
     # ---------------------------------------------------------------- summary plots
     def vs(col, ylabel, stem, err=None, ref=None):
+        if a.production:                        # no plots with the threshold on the x axis
+            return
         if col not in df.columns or not np.isfinite(df[col].astype(float)).any():
             return
         fig, ax = plt.subplots(figsize=(7.5, 4.8))
@@ -681,7 +725,7 @@ def main():
         ax.set_title("{}  {}  {}".format(serial, point, scan), fontsize=10)
         ax.grid(True, color="#e1e0d9", lw=0.6)
         fig.tight_layout()
-        fig.savefig(out / "timing" / "delta_t_all.png", dpi=110)
+        fig.savefig(out / "timing" / fn("delta_t_all.png"), dpi=110)
         plt.close(fig)
 
     # all final charge fits on one page
@@ -689,24 +733,24 @@ def main():
     sheets = {"all_vthr.png": "{}.png"}
     if a.model == "fit4":
         sheets = {"all_vthr_mirror.png": "{}.png", "all_vthr_fit.png": "{}_ped2gtotal.png"}
-        old_sheet = out / "charge" / "all_vthr.png"
+        old_sheet = out / "charge" / fn("all_vthr.png")
         if old_sheet.exists():
             old_sheet.unlink()
     for name, pat in sheets.items():
         try:
             from PIL import Image
-            ims = [Image.open(out / "charge" / pat.format(vtag(v))) for v in vlist
-                   if (out / "charge" / pat.format(vtag(v))).exists()]
+            ims = [Image.open(out / "charge" / fn(pat.format(vtag(v)))) for v in vlist
+                   if (out / "charge" / fn(pat.format(vtag(v)))).exists()]
             w, h = ims[0].size
-            nc = 4
+            nc = min(4, len(ims))
             nr = -(-len(ims) // nc)
             sheet = Image.new("RGB", (w * nc, h * nr), "white")
             for i, im in enumerate(ims):
                 sheet.paste(im.convert("RGB"), ((i % nc) * w, (i // nc) * h))
-            sheet.save(out / "charge" / name)
+            sheet.save(out / "charge" / fn(name))
         except Exception as exc:
             log.warning("%s: %s", name, exc)
-    log.info("-> %s", out / "vthr_summary.csv")
+    log.info("-> %s", out / fn("vthr_summary.csv"))
     print("VTHR_STUDY_DONE", out)
 
 

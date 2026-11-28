@@ -31,6 +31,13 @@
 #  Submitted points are remembered (SUBMIT_LIST) and never submitted again,
 #  unless the backup re-transferred one of their files (size/mtime changed).
 #
+#  Second job per point (VTHR, default 1.6,2.4 mV; VTHR="" = off): fixed PMT thresholds for the fit4 analysis
+#       runners/aus_cluster_runner-raw2root-hk.py --vthr-mv VTHR  -> runners/aus_raw2root_vthr.py (VTHR_NEVENT events)
+#       out : SUKAP_OUT_BASE/scan_.../<PMT>/outputs_vthr1p6mV/output_thetaX_phiY.root, outputs_vthr2p4mV/...
+#             SUKAP_OUT_BASE/scan_.../<PMT>/configs/thetaX_phiY_raw2root_vthr.yaml
+#  remembered in VSUBMIT_LIST.  Points of the past: start with -date YYYYMMDD of the first scan -> every point
+#  of the DONE list gets its fixed-threshold job (points already in SUBMIT_LIST get only this job).
+#
 #  While running, type in this terminal:  status | log | jobs | quit | help
 # =====================================================================
 
@@ -56,6 +63,9 @@ NEVENT="${NEVENT:-300000}"
 NSIGMA="${NSIGMA:-2.2}"             # PulseStart threshold [baseline sigma] (charge)
 VCUT="${VCUT:-2.0}"                 # fixed PMT threshold [mV] for the timing file (0 = off)
 ELAPSE="${ELAPSE:-1:00:00}"
+VTHR="${VTHR-1.6,2.4}"              # fixed PMT thresholds [mV] of the fit4 job ("" = no such job)
+VTHR_NEVENT="${VTHR_NEVENT:-0}"     # events of the fit4 job (0 = all)
+VTHR_ELAPSE="${VTHR_ELAPSE:-1:00:00}"
 MAX_ACTIVE=${MAX_ACTIVE:-100}       # hk queue limit for hkpd (all hkpd jobs are counted)
 
 INTERVAL=${INTERVAL:-300}           # [s] between submission cycles
@@ -66,6 +76,7 @@ LOG_DIR="$HOME/precal_transfer_logs"
 DONE_LIST="$LOG_DIR/AUSbackup_done.list"        # written by 1112-AUSbackup.sh
 SUBMIT_LIST="$LOG_DIR/AUSjobs_raw2root_submitted.list"   # elec/scan/PMT/thetaX_phiY<TAB>signature<TAB>job id<TAB>date
                                                 # (new name: points of the pyrate era are submitted again)
+VSUBMIT_LIST="$LOG_DIR/AUSjobs_vthr_submitted.list"      # same format, fixed-threshold jobs (aus_raw2root_vthr.py)
 STATUS_FILE="/tmp/precal_AUSjobs.status"
 STOP_FILE="/tmp/precal_AUSjobs.stop"
 INSTANCE_LOCK="/tmp/precal_AUSjobs.lock"
@@ -85,7 +96,7 @@ Usage:  $0 [-date YYYYMMDD] [-elec caendigi|hkelec] [-dry]
   -elec NAME       electronics directory (default: $ELEC)
   -dry             make configs/job scripts on sukap but do not pjsub (runner --dry-run)
   status           print the status of the running submitter
-Env overrides: PROFILES NEVENT NSIGMA VCUT ELAPSE MAX_ACTIVE INTERVAL SETTLE
+Env overrides: PROFILES NEVENT NSIGMA VCUT ELAPSE MAX_ACTIVE INTERVAL SETTLE  VTHR (1.6,2.4; "" = off) VTHR_NEVENT VTHR_ELAPSE
 EOF
 }
 
@@ -131,7 +142,8 @@ exec 7>"$INSTANCE_LOCK"
 flock -n 7 || { echo "1113-AUSjobsubmission.sh is already running.  (./1113-AUSjobsubmission.sh status)"; exit 1; }
 
 # ============================ Connection / environment check =========
-mkdir -p "$LOG_DIR"; touch "$DONE_LIST" "$SUBMIT_LIST"; rm -f "$STOP_FILE"
+[ -z "$VTHR" ] || [[ "$VTHR" =~ ^[0-9.]+(,[0-9.]+)*$ ]] || { echo "VTHR must be like 1.6,2.4 (got '$VTHR')"; exit 1; }
+mkdir -p "$LOG_DIR"; touch "$DONE_LIST" "$SUBMIT_LIST" "$VSUBMIT_LIST"; rm -f "$STOP_FILE"
 [ -s "$DONE_LIST" ] || echo "NOTE: $DONE_LIST is empty – is 1112-AUSbackup.sh running?"
 
 read -rsp "Password for $SUKAP_USER@$SUKAP_HOST (sukap): " SUKAP_PASS; echo
@@ -144,6 +156,7 @@ CHK=$(sbash 2>&1 <<EOF
 for c in pjsub pjstat; do command -v \$c >/dev/null || echo "NG: \$c not in PATH"; done
 [ -r '$UAP_DIR/$RUNNER' ]           || echo "NG: cannot read $UAP_DIR/$RUNNER (UAP-Shifter branch 1116?)"
 [ -r '$UAP_DIR/runners/aus_raw2root.py' ] || echo "NG: cannot read $UAP_DIR/runners/aus_raw2root.py"
+[ -z '$VTHR' ] || [ -r '$UAP_DIR/runners/aus_raw2root_vthr.py' ] || echo "NG: cannot read $UAP_DIR/runners/aus_raw2root_vthr.py (patch 0030)"
 [ -r '$CONDA_SH' ]                  || echo "NG: cannot read $CONDA_SH"
 [ -x '$CONDA_ENV/bin/python3' ]     || echo "NG: cannot run $CONDA_ENV/bin/python3"
 '$CONDA_ENV/bin/python3' -c 'import numpy, uproot' 2>/dev/null || echo "NG: numpy / uproot missing in $CONDA_ENV"
@@ -168,17 +181,19 @@ log() { echo "[$(date '+%F %T')] $*" >> "$LOG_FILE"; }
     echo "Output   : sukap:$SUKAP_OUT_BASE/scan_.../<PMT>"
     echo "Profiles : $PROF_STR"
     echo "Job      : runners/aus_raw2root.py  queue=$QUEUE  Nevent=$NEVENT  nsigma=$NSIGMA  vcut=${VCUT}mV  elapse=$ELAPSE  max=$MAX_ACTIVE$( [ $DRY = 1 ] && echo '  (DRY RUN)')"
+    echo "Job fit4 : $( [ -n "$VTHR" ] && echo "runners/aus_raw2root_vthr.py  Vthr=${VTHR} mV  Nevent=$VTHR_NEVENT (0 = all)  elapse=$VTHR_ELAPSE  -> $VSUBMIT_LIST" || echo off)"
     echo "------------------------------------------------------------"
 } > "$LOG_FILE"
 
 # ============================ Worker =================================
 worker() {
-    declare -A SUBMITTED NGCNT GIVEUP MULTI
+    declare -A SUBMITTED VSUB NGCNT GIVEUP MULTI
     local k sig rest
     while IFS=$'\t' read -r k sig rest; do [ -n "$k" ] && SUBMITTED[$k]="$sig"; done < "$SUBMIT_LIST"
+    while IFS=$'\t' read -r k sig rest; do [ -n "$k" ] && VSUB[$k]="$sig"; done < "$VSUBMIT_LIST"
 
     ST_STATE="idle"; ST_LAST="-"; ST_NEXT="-"; ST_ACTIVE="-"; ST_WAITING=0; ST_READY=0
-    N_SUB=0; N_NG=0
+    N_SUB=0; N_VSUB=0; N_NG=0
 
     write_status() {
         {
@@ -188,7 +203,7 @@ worker() {
             echo "Output    : sukap:$SUKAP_OUT_BASE/scan_.../<PMT>"
             echo "Jobs      : active $ST_ACTIVE / $MAX_ACTIVE   (hkpd, pjstat at last cycle)"
             echo "Points    : ready but not yet submitted $ST_READY   incomplete (waiting for channels/DAQ) $ST_WAITING"
-            echo "Totals    : submitted $N_SUB   NG $N_NG$( [ $DRY = 1 ] && echo '   (DRY RUN)')"
+            echo "Totals    : submitted $N_SUB   fit4 (Vthr ${VTHR:-off}) $N_VSUB   NG $N_NG$( [ $DRY = 1 ] && echo '   (DRY RUN)')"
             echo "Last cycle: $ST_LAST      Next cycle : $ST_NEXT"
             echo "Log       : $LOG_FILE"
             echo "Recent    :"
@@ -205,10 +220,12 @@ echo "$out" | awk '$1 ~ /^[0-9]+(\[[0-9]+\])?$/' | wc -l
 EOF
     }
 
-    # $1 scan  $2 pmt  $3 (label, unused)  $4 channels  $5.. points (thetaX_phiY) -> runner output
+    # $1 scan  $2 pmt  $3 kind (main | vthr)  $4 channels  $5.. points (thetaX_phiY) -> runner output
     submit_points() {
-        local scan=$1 pmt=$2 tpl=$3 chs=$4; shift 4
+        local scan=$1 pmt=$2 kind=$3 chs=$4; shift 4
         local dry=""; [ $DRY = 1 ] && dry="--dry-run"
+        local kopt="--Nevent '$NEVENT' --elapse '$ELAPSE'"
+        [ "$kind" = vthr ] && kopt="--Nevent '$VTHR_NEVENT' --elapse '$VTHR_ELAPSE' --vthr-mv '$VTHR'"
         local out="$SUKAP_OUT_BASE/$scan/$pmt"
         sbash 2>&1 <<EOF
 set +u
@@ -223,10 +240,9 @@ python3 '$UAP_DIR/$RUNNER' \\
   --scheduler-log-dir '$out/scheduler' \\
   --channels '$chs' \\
   --queue '$QUEUE' \\
-  --Nevent '$NEVENT' \\
+  $kopt \\
   --nsigma '$NSIGMA' \\
   --vcut-mv '$VCUT' \\
-  --elapse '$ELAPSE' \\
   --max-active-jobs '$MAX_ACTIVE' \\
   --poll-seconds 30 $dry \\
   --points $*
@@ -292,12 +308,14 @@ EOF
             key="$ELEC/$pk"
             sig=${PSIG[$pk]}
             if [ -z "$sig" ]; then ST_WAITING=$(( ST_WAITING + 1 )); continue; fi
-            [ "${SUBMITTED[$key]}" = "$sig" ] && continue
-            [ "${GIVEUP[$key]}" = "$sig" ] && continue
+            local kinds=""
+            [ "${SUBMITTED[$key]}" != "$sig" ] && [ "${GIVEUP[$key]}" != "$sig" ] && kinds+=" main"
+            [ -n "$VTHR" ] && [ "${VSUB[$key]}" != "$sig" ] && [ "${GIVEUP[$key#vthr]}" != "$sig" ] && kinds+=" vthr"
+            [ -n "$kinds" ] || continue
             # finished = DAQ already wrote a later point of the same scan/PMT, or old enough
-            local pl=${PT_LAST[$pk]} sl=${SP_LAST[${pk%/*}]}
+            local pl=${PT_LAST[$pk]} sl=${SP_LAST[${pk%/*}]} kd
             if (( sl > pl || now - pl >= SETTLE )); then
-                READY+=("${PT_LAST[$pk]} $pk")
+                for kd in $kinds; do READY+=("${PT_LAST[$pk]} $kd $pk"); done
             else
                 ST_WAITING=$(( ST_WAITING + 1 ))
             fi
@@ -305,7 +323,7 @@ EOF
         ST_READY=${#READY[@]}
         ST_LAST=$(date '+%m/%d %H:%M:%S')
         (( ${#READY[@]} )) || return
-        mapfile -t READY < <(printf '%s\n' "${READY[@]}" | sort -n | cut -d' ' -f2)   # oldest first
+        mapfile -t READY < <(printf '%s\n' "${READY[@]}" | sort -n | cut -d' ' -f2-)   # "kind point", oldest first
 
         # 3. free slots in the queue
         ST_STATE="checking the queue (pjstat)"; write_status
@@ -319,20 +337,22 @@ EOF
             log "[QUEUE]   $active/$MAX_ACTIVE jobs active – ${#READY[@]} point(s) wait for the next cycle"; return
         fi
         (( ${#READY[@]} > free )) && READY=("${READY[@]:0:free}")
-        log "[CYCLE]   ${ST_READY} point(s) ready, $active/$MAX_ACTIVE jobs active -> submitting ${#READY[@]}"
+        log "[CYCLE]   ${ST_READY} job(s) ready, $active/$MAX_ACTIVE jobs active -> submitting ${#READY[@]}"
 
-        # 4. submit, grouped by scan/PMT
+        # 4. submit, grouped by scan/PMT, channel set and kind
         declare -A GROUP
-        for pk in "${READY[@]}"; do GROUP[${pk%/*}|${PPROF[$pk]}]+="${pk##*/} "; done
+        local kd kp
+        for kp in "${READY[@]}"; do kd=${kp%% *}; pk=${kp#* }; GROUP[${pk%/*}|${PPROF[$pk]}|$kd]+="${pk##*/} "; done
         local gk pi
         for gk in "${!GROUP[@]}"; do
             [ -f "$STOP_FILE" ] && break
-            sp=${gk%|*}; pi=${gk##*|}
+            sp=${gk%%|*}; pi=${gk#*|}; pi=${pi%|*}; kd=${gk##*|}
             scan=${sp%%/*}; pmt=${sp#*/}
             local pts=( ${GROUP[$gk]} ) out line rc
-            ST_STATE="submitting  $sp  (${#pts[@]} point(s), ${PROF_TPL[$pi]})"; write_status
-            log "[GROUP]   $sp  wave{${PROF_CH[$pi]}} -> ${PROF_TPL[$pi]}  (${#pts[@]} point(s))"
-            out=$(submit_points "$scan" "$pmt" "${PROF_TPL[$pi]}" "${PROF_CH[$pi]}" "${pts[@]}")
+            local kl=""; [ "$kd" = vthr ] && kl="  fit4 Vthr ${VTHR} mV"
+            ST_STATE="submitting  $sp  (${#pts[@]} point(s), ${PROF_TPL[$pi]}$kl)"; write_status
+            log "[GROUP]   $sp  wave{${PROF_CH[$pi]}} -> ${PROF_TPL[$pi]}  (${#pts[@]} point(s))$kl"
+            out=$(submit_points "$scan" "$pmt" "$kd" "${PROF_CH[$pi]}" "${pts[@]}")
             rc=$(grep -o 'RUNNER_EXIT:.*' <<< "$out" | tail -1); rc=${rc#RUNNER_EXIT:}
             echo "$out" | grep -v '^RUNNER_EXIT:' | sed "s|^|          [$sp] |" >> "$LOG_FILE"
             for pt in "${pts[@]}"; do
@@ -340,13 +360,20 @@ EOF
                 line=$(grep -E "^\[(OK|DRY)\][[:space:]]+$pt([[:space:]]|$)" <<< "$out" | head -1)
                 if [ -n "$line" ]; then
                     local job=${line#*-> }
-                    SUBMITTED[$key]="$sig"; unset 'NGCNT[$key]'
-                    printf '%s\t%s\t%s\t%s\n' "$key" "$sig" "$job" "$(date '+%F %T')" >> "$SUBMIT_LIST"
-                    N_SUB=$(( N_SUB + 1 ))
-                    log "[SUBMIT]  $key  ->  $job"
+                    if [ "$kd" = vthr ]; then
+                        VSUB[$key]="$sig"; unset 'NGCNT[$key#vthr]'
+                        printf '%s\t%s\t%s\t%s\n' "$key" "$sig" "$job" "$(date '+%F %T')" >> "$VSUBMIT_LIST"
+                        N_VSUB=$(( N_VSUB + 1 ))
+                        log "[SUBMIT]  $key  fit4 Vthr ${VTHR} mV  ->  $job"
+                    else
+                        SUBMITTED[$key]="$sig"; unset 'NGCNT[$key]'
+                        printf '%s\t%s\t%s\t%s\n' "$key" "$sig" "$job" "$(date '+%F %T')" >> "$SUBMIT_LIST"
+                        N_SUB=$(( N_SUB + 1 ))
+                        log "[SUBMIT]  $key  ->  $job"
+                    fi
                 else
                     line=$(grep -E "^\[(FAIL|SKIP)\][[:space:]]+$pt[:[:space:]]" <<< "$out" | head -1)
-                    point_ng "$key" "$sig" "${line:-runner exit $rc (see the lines above)}"
+                    point_ng "$key$( [ "$kd" = vthr ] && echo '#vthr')" "$sig" "${line:-runner exit $rc (see the lines above)}"
                 fi
             done
         done
@@ -390,6 +417,7 @@ AUS job submitter started  (PID $WPID)
   output : sukap:$SUKAP_OUT_BASE/scan_.../<PMT>
   profile: $PROF_STR
   job    : runners/aus_raw2root.py  queue=$QUEUE  Nevent=$NEVENT  nsigma=$NSIGMA  vcut=${VCUT}mV  elapse=$ELAPSE  (max $MAX_ACTIVE active)
+  fit4   : $( [ -n "$VTHR" ] && echo "runners/aus_raw2root_vthr.py  Vthr=${VTHR} mV  Nevent=$VTHR_NEVENT (0 = all)  elapse=$VTHR_ELAPSE" || echo off)
   cycle  : every $((INTERVAL/60)) min
   log    : $LOG_FILE
 Commands:  status | log | jobs | quit | help

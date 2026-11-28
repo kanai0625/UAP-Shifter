@@ -18,6 +18,10 @@ Out layout : <out-dir>/outputs/              main ROOT files
       --out-dir /disk03/hk04/precalib/production/aus/processed/scan_20261108_135057/EM5370-B \\
       --channels 0,1,5,7 --queue hk --Nevent 300000 --vcut-mv 2.0 --elapse 1:00:00
 
+With --vthr-mv 1.6,2.4 the job is runners/aus_raw2root_vthr.py instead (fixed PMT thresholds for the fit4
+analysis):  <out-dir>/outputs_vthr1p6mV/output_<pt>.root, outputs_vthr2p4mV/..., configs/<pt>_raw2root_vthr.yaml,
+            jobs/job_<pt>_vthr.sh, logs/<pt>_vthr.log, <scheduler-log-dir>/<pt>_vthr.out/.err
+
 Prints one line per point:  [OK]   thetaX_phiY -> <pjsub message>   /  [DRY] ...  /  [SKIP] ...  /  [FAIL] ...
 """
 
@@ -75,6 +79,9 @@ def main():
                     help="fixed PMT threshold [mV] for the timing file (0 = off); the text is used in the "
                          "directory name outputs_vcut<V>mV, e.g. 2.0 -> outputs_vcut2.0mV")
     ap.add_argument("--vcut-edge", choices=["max", "first"], default="max")
+    ap.add_argument("--vthr-mv", default="",
+                    help="fixed-threshold jobs (aus_raw2root_vthr.py) with these thresholds, e.g. 1.6,2.4, "
+                         "INSTEAD of the aus_raw2root.py jobs")
     ap.add_argument("--max-points", type=int, default=0)
     ap.add_argument("--queue", "-q", default="hk")
     ap.add_argument("--elapse", default="1:00:00")
@@ -114,8 +121,8 @@ def main():
     if not keys:
         sys.exit("No matching points found in {}".format(raw_dir))
 
-    dirs = {k: run_base / k for k in ("outputs", "configs", "jobs", "logs")}
-    if vtag:
+    dirs = {k: run_base / k for k in (("configs", "jobs", "logs") if a.vthr_mv else ("outputs", "configs", "jobs", "logs"))}
+    if vtag and not a.vthr_mv:
         dirs["vcut"] = run_base / vtag
     sched = Path(a.scheduler_log_dir).resolve() if a.scheduler_log_dir else run_base / "scheduler"
     for d in list(dirs.values()) + [sched]:
@@ -124,6 +131,8 @@ def main():
     prefix = sys.prefix                                   # conda environment of the caller
     conda_sh = Path(prefix).parents[1] / "etc" / "profile.d" / "conda.sh"
     raw2root = (repo / "runners" / "aus_raw2root.py").resolve()
+    raw2root_vthr = (repo / "runners" / "aus_raw2root_vthr.py").resolve()
+    sfx = "_vthr" if a.vthr_mv else ""
     submitted = skipped = 0
     for theta, phi in keys:
         ws, chans = points[(theta, phi)]
@@ -133,30 +142,39 @@ def main():
             print("[SKIP] {}: missing channels {}".format(pt, missing))
             skipped += 1
             continue
-        out = dirs["outputs"] / "output_{}.root".format(pt)
-        vout = dirs["vcut"] / "output_{}.root".format(pt) if vtag else None
-        (dirs["configs"] / "{}_raw2root.yaml".format(pt)).write_text(
-            "point: {}\ninput_dir: {}\nchannels: [{}]\npmt_ch: {}\nnevent: {}\nnsigma: {}\nnconsec: {}\n"
-            "vcut_mv: {}\nvcut_edge: {}\nout: {}\nvcut_out: {}\n".format(
-                pt, ws, ", ".join(map(str, channels)), pmt_ch, a.Nevent, a.nsigma, a.nconsec, a.vcut_mv,
-                a.vcut_edge, out, vout or ""))
-        vflag = ' --vcut-mv {} --vcut-out "{}" --vcut-edge {}'.format(a.vcut_mv, vout, a.vcut_edge) if vtag else ""
         env = ["set +u"]
         if conda_sh.is_file():
             env += ['source "{}"'.format(conda_sh), 'conda activate "{}"'.format(prefix)]
         env += ['export PATH="{}/bin:$PATH"'.format(prefix),
                 'export UAP_HOME="{}" PYTHONPATH="{}:${{PYTHONPATH:-}}"'.format(uap_home, uap_home)]
-        job = dirs["jobs"] / "job_{}.sh".format(pt)
+        if a.vthr_mv:
+            body = """python3 "{r}" --input-dir "{ws}" --out-dir "{od}" --channels {ch} --pmt-ch {pc} --vthr {vt} \\
+    --nevent {nev} --nsigma {ns} > "{log}" 2>&1
+""".format(r=raw2root_vthr, ws=ws, od=run_base, ch=",".join(map(str, channels)), pc=pmt_ch, vt=a.vthr_mv,
+           nev=a.Nevent, ns=a.nsigma, log=dirs["logs"] / "{}_vthr.log".format(pt))
+        else:
+            body = None
+        out = dirs["outputs"] / "output_{}.root".format(pt) if not a.vthr_mv else None
+        vout = dirs["vcut"] / "output_{}.root".format(pt) if (vtag and not a.vthr_mv) else None
+        if body is None:
+            (dirs["configs"] / "{}_raw2root.yaml".format(pt)).write_text(
+                "point: {}\ninput_dir: {}\nchannels: [{}]\npmt_ch: {}\nnevent: {}\nnsigma: {}\nnconsec: {}\n"
+                "vcut_mv: {}\nvcut_edge: {}\nout: {}\nvcut_out: {}\n".format(
+                    pt, ws, ", ".join(map(str, channels)), pmt_ch, a.Nevent, a.nsigma, a.nconsec, a.vcut_mv,
+                    a.vcut_edge, out, vout or ""))
+        vflag = ' --vcut-mv {} --vcut-out "{}" --vcut-edge {}'.format(a.vcut_mv, vout, a.vcut_edge) if vout else ""
+        if body is None:
+            body = """python3 "{r2r}" --input-dir "{ws}" --channels {ch} --out "{out}" --nevent {nev} \\
+    --nsigma {ns} --nconsec {nc}{vflag} > "{log}" 2>&1
+""".format(r2r=raw2root, ws=ws, ch=",".join(map(str, channels)), out=out, nev=a.Nevent, ns=a.nsigma,
+           nc=a.nconsec, vflag=vflag, log=dirs["logs"] / "{}.log".format(pt))
+        job = dirs["jobs"] / "job_{}{}.sh".format(pt, sfx)
         job.write_text("""#!/usr/bin/env bash
 #PJM -L rscgrp={q}
 #PJM -L elapse={el}
 {env}
 set -eo pipefail
-python3 "{r2r}" --input-dir "{ws}" --channels {ch} --out "{out}" --nevent {nev} \\
-    --nsigma {ns} --nconsec {nc}{vflag} > "{log}" 2>&1
-""".format(q=a.queue, el=a.elapse, env="\n".join(env), r2r=raw2root, ws=ws, ch=",".join(map(str, channels)),
-           out=out, nev=a.Nevent, ns=a.nsigma, nc=a.nconsec, vflag=vflag,
-           log=dirs["logs"] / "{}.log".format(pt)), encoding="utf-8")
+{body}""".format(q=a.queue, el=a.elapse, env="\n".join(env), body=body), encoding="utf-8")
         job.chmod(0o755)
         if a.dry_run:
             print("[DRY] {} -> {}".format(pt, job))
@@ -168,8 +186,8 @@ python3 "{r2r}" --input-dir "{ws}" --channels {ch} --out "{out}" --nevent {nev} 
                 break
             print("[WAIT] active_jobs={} >= limit={}; sleep {}s".format(active, a.max_active_jobs, a.poll_seconds))
             time.sleep(a.poll_seconds)
-        rc, txt = run_cmd([a.submit_cmd, "-N", "{}_{}_{}".format(a.job_prefix, theta, phi),
-                           "-o", str(sched / "{}.out".format(pt)), "-e", str(sched / "{}.err".format(pt)),
+        rc, txt = run_cmd([a.submit_cmd, "-N", "{}_{}_{}".format("ausv" if a.vthr_mv else a.job_prefix, theta, phi),
+                           "-o", str(sched / "{}{}.out".format(pt, sfx)), "-e", str(sched / "{}{}.err".format(pt, sfx)),
                            "-L", "rscgrp={}".format(a.queue), "-L", "elapse={}".format(a.elapse), str(job)])
         if rc == 0:
             submitted += 1
@@ -178,8 +196,9 @@ python3 "{r2r}" --input-dir "{ws}" --channels {ch} --out "{out}" --nevent {nev} 
             print("[FAIL] {} submit failed (rc={})".format(pt, rc))
             if txt.strip():
                 print(txt.strip())
-    print("[DONE] submitted={}, skipped={}, total_points={}, base={}, pmt_ch={}, timing file={}".format(
-        submitted, skipped, len(keys), run_base, pmt_ch, vtag or "off"))
+    print("[DONE] submitted={}, skipped={}, total_points={}, base={}, pmt_ch={}, {}".format(
+        submitted, skipped, len(keys), run_base, pmt_ch,
+        "fixed thresholds {} mV (aus_raw2root_vthr.py)".format(a.vthr_mv) if a.vthr_mv else "timing file={}".format(vtag or "off")))
 
 
 if __name__ == "__main__":

@@ -48,6 +48,16 @@
 #         only scan / PMTs whose analysis is finished; the others are listed and go into a later report
 #         runners/aus_daily_report.py -> REPORT_DIR/AUS_daily_report_YYYYMMDD.pdf (YYYYMMDD = yesterday)
 #         + copy to WEB_BASE/daily_report/        (command "report [YYYYMMDD]" = make it now)
+#    8. fit4 analysis (the work21 charge + timing fit) at the fixed PMT thresholds VTHR (default 1.6, 2.4 mV),
+#       input = the fixed-threshold jobs of 1113-AUSjobsubmission.sh (VSUBMIT_LIST), at most FIT4_PER_CYCLE per cycle:
+#         runners/aus_fit4_point.py  <- processed/scan_.../<PMT>/outputs_vthr1p6mV/output_thetaX_phiY.root, ...
+#         -> processed/scan_.../<PMT>/fit4/charge/  thetaX_phiY_vthr1p6mV.png (+ _steps, _ped2g, _ped2gtotal),
+#                                                   thetaX_phiY_all_vthr_mirror.png, thetaX_phiY_all_vthr_fit.png
+#            processed/scan_.../<PMT>/fit4/timing/  thetaX_phiY_vthr1p6mV_<EMG plots>.png, thetaX_phiY_delta_t_all.png
+#            processed/scan_.../<PMT>/fit4/summary/ thetaX_phiY_vthr1p6mV_valley_dt.png, _valley_dt2d.png, _dt2d_all.png
+#            processed/scan_.../<PMT>/fit4/fit4_summary_<PMT>.csv  (+ thetaX_phiY_vthr_summary.csv, logs/)
+#         -> copied to WEB_BASE/scan_.../<PMT>/fit4/{charge,timing,summary}/ (+ the CSV) with the other PNGs (step 6)
+#       remembered in FIT4_LIST (with the job id); a point that failed 3 times is given up.
 #  Analysed points are remembered (ANA_LIST, with the job id) and never redone,
 #  unless the point is submitted again (new job id).
 #
@@ -75,7 +85,10 @@ SUKAP_RAW_BASE="/disk03/hk04/precalib/production/aus"   # raw: <base>/<elec>/sca
 WAVEFORM_PY="$UAP_DIR/runners/AUSwaveform-2Dplot.py"      # git branch 1107
 WF_OPTS="${WF_OPTS:-}"              # extra options for AUSwaveform-2Dplot.py, e.g. "--nevent 100000"
 WF_PER_CYCLE=${WF_PER_CYCLE:-10}    # waveform points per cycle (root2csv of new points is not delayed)
-WEB_BASE="/home/hkpd/public_html/precalib/aus_daily_check"   # PNG copies: <base>/scan_.../<PMT>/{charge,timing,waveformdist}
+WEB_BASE="/home/hkpd/public_html/precalib/aus_daily_check"
+VTHR="${VTHR-1.6,2.4}"              # fixed PMT thresholds [mV] of the fit4 analysis (same as 1113-AUSjobsubmission.sh; "" = off)
+FIT4_PY="$UAP_DIR/runners/aus_fit4_point.py"
+FIT4_PER_CYCLE=${FIT4_PER_CYCLE:-30}   # fit4 points per cycle (the backlog of old scans is done over several cycles)   # PNG copies: <base>/scan_.../<PMT>/{charge,timing,waveformdist}
 
 REPORT_TIME="0930"                  # daily report every day at HHMM (-report-time HHMM, -no-report)
 REPORT_DIR="/disk03/hk04/precalib/production/aus/daily_report"   # AUS_daily_report_YYYYMMDD.pdf
@@ -91,6 +104,8 @@ LOG_DIR="$HOME/precal_transfer_logs"
 SUBMIT_LIST="$LOG_DIR/AUSjobs_raw2root_submitted.list"   # written by 1113-AUSjobsubmission.sh
 ANA_LIST="$LOG_DIR/AUSana_raw2root_done.list"            # key<TAB>job id<TAB>date
 WF_LIST="$LOG_DIR/AUSwave_done.list"            # key<TAB>date   (waveform 2D plots made)
+VSUBMIT_LIST="$LOG_DIR/AUSjobs_vthr_submitted.list"     # written by 1113-AUSjobsubmission.sh (fixed-threshold jobs)
+FIT4_LIST="$LOG_DIR/AUSana_fit4_done.list"              # key<TAB>job id<TAB>date
 STATUS_FILE="/tmp/precal_AUSana.status"
 STOP_FILE="/tmp/precal_AUSana.stop"
 REPORT_FILE="/tmp/precal_AUSana.report"   # "report" command: date of the report to make now
@@ -110,7 +125,7 @@ Usage:  $0 [-date YYYYMMDD] [-replot] [-publish] [-report-time HHMM | -no-report
   -publish         copy the PNGs of every analysed PMT to the web dir once at start
   -report-time HHMM  daily report time (default ${REPORT_TIME:0:2}:${REPORT_TIME:2:2});  -no-report: no daily report
   status           print the status of the running analysis
-Env overrides: VCUT POINT_OPTS PMT_CH_CANDIDATES WF_OPTS WF_PER_CYCLE INTERVAL ROOT_SETTLE
+Env overrides: VCUT POINT_OPTS PMT_CH_CANDIDATES WF_OPTS WF_PER_CYCLE INTERVAL ROOT_SETTLE  VTHR (1.6,2.4; "" = off) FIT4_PER_CYCLE
 EOF
 }
 
@@ -160,7 +175,9 @@ done
 exec 7>"$INSTANCE_LOCK"
 flock -n 7 || { echo "1113-AUSUAP-auto.sh is already running.  (./1113-AUSUAP-auto.sh status)"; exit 1; }
 
-mkdir -p "$LOG_DIR"; touch "$ANA_LIST" "$WF_LIST"; rm -f "$STOP_FILE" "$REPORT_FILE"
+[ -z "$VTHR" ] || [[ "$VTHR" =~ ^[0-9.]+(,[0-9.]+)*$ ]] || { echo "VTHR must be like 1.6,2.4 (got '$VTHR')"; exit 1; }
+VTAGS=""; for v in ${VTHR//,/ }; do VTAGS+="$(printf 'vthr%.1fmV' "$v" | tr . p) "; done     # 1.6 -> vthr1p6mV
+mkdir -p "$LOG_DIR"; touch "$ANA_LIST" "$WF_LIST" "$VSUBMIT_LIST" "$FIT4_LIST"; rm -f "$STOP_FILE" "$REPORT_FILE"
 [ -s "$SUBMIT_LIST" ] || echo "NOTE: $SUBMIT_LIST is empty – has 1113-AUSjobsubmission.sh submitted anything?"
 
 read -rsp "Password for $SUKAP_USER@$SUKAP_HOST (sukap): " SUKAP_PASS; echo
@@ -172,7 +189,7 @@ echo "Checking the environment on sukap as $SUKAP_USER ..."
 CHK=$( { remote_env; cat <<EOF
 for f in '$POINT_SH' '$MERGE_PY' '$UAP_DIR/runners/aus_root2csv.py' '$UAP_DIR/uap/fit/aus_timing_late.py' \
          '$UAP_DIR/config/aus_root2csv_charge_default.yaml' '$UAP_DIR/config/aus_root2csv_emg_default.yaml' '$WAVEFORM_PY' \
-         '$SUMMARY_PY' '$REPORT_PY'; do
+         '$SUMMARY_PY' '$REPORT_PY' $( [ -n "$VTHR" ] && echo "'$FIT4_PY' '$UAP_DIR/runners/aus_vthr_study.py' '$UAP_DIR/uap/fit/aus_charge_fit4.py'"); do
     [ -r "\$f" ] || echo "NG: cannot read \$f  (UAP-Shifter branch 1116?)"
 done
 python3 -c 'import uproot, iminuit, scipy, yaml, pandas, matplotlib, PIL, uap.engine.csv2plot, uap.engine.root2csv' 2>&1 | tail -2 | sed 's/^/NG: python: /'
@@ -197,20 +214,22 @@ log() { echo "[$(date '+%F %T')] $*" >> "$LOG_FILE"; }
     echo "Input    : $SUBMIT_LIST  (scans >= $MIN_DATE)"
     echo "Base     : sukap:$SUKAP_OUT_BASE/scan_.../<PMT>"
     echo "Point    : runners/aus_run_point.sh  -vcut $VCUT $POINT_OPTS"
-    echo "Web      : sukap:$WEB_BASE/scan_.../<PMT>/{charge,timing,waveformdist,plots}"
+    echo "Web      : sukap:$WEB_BASE/scan_.../<PMT>/{charge,timing,waveformdist,plots,fit4}"
+    echo "fit4     : $( [ -n "$VTHR" ] && echo "runners/aus_fit4_point.py  Vthr ${VTHR} mV ($VTAGS)  <- $VSUBMIT_LIST, max $FIT4_PER_CYCLE per cycle" || echo off)"
     echo "------------------------------------------------------------"
 } > "$LOG_FILE"
 
 # ============================ Worker =================================
 worker() {
-    declare -A ANA NGCNT GIVEUP FAILED WF WNG PUBQ
+    declare -A ANA NGCNT GIVEUP FAILED WF WNG PUBQ F4 F4NG F4FAIL
     local k j rest
     while IFS=$'\t' read -r k j rest; do [ -n "$k" ] && ANA[$k]="$j"; done < "$ANA_LIST"
+    while IFS=$'\t' read -r k j rest; do [ -n "$k" ] && F4[$k]="$j"; done < "$FIT4_LIST"
     while IFS=$'\t' read -r k rest; do [ -n "$k" ] && WF[$k]=1; done < "$WF_LIST"
 
     ST_STATE="idle"; ST_LAST="-"; ST_NEXT="-"; ST_CUR=""
     ST_RUNNING=0; ST_READY=0; ST_WAITROOT=0; N_DONE=0; N_NG=0; N_PLOT=0; N_FAIL=0
-    ST_WFLEFT=0; N_WF=0; N_WFNG=0; N_PUB=0; ST_REPORT="-"; ST_NEXT_REPORT="-"; NEXT_REPORT=0
+    ST_WFLEFT=0; N_WF=0; N_WFNG=0; N_PUB=0; N_F4=0; N_F4NG=0; ST_F4="-"; ST_REPORT="-"; ST_NEXT_REPORT="-"; NEXT_REPORT=0
 
     write_status() {
         {
@@ -222,6 +241,7 @@ worker() {
             echo "Points    : job queued/running $ST_RUNNING   root not settled $ST_WAITROOT   ready $ST_READY"
             echo "Totals    : analysed $N_DONE   NG $N_NG   job failed (no root) $N_FAIL   PMT plots made $N_PLOT"
             echo "Waveform  : done $N_WF   NG $N_WFNG   left $ST_WFLEFT   (max $WF_PER_CYCLE per cycle)"
+            [ -n "$VTHR" ] && echo "fit4      : done $N_F4   NG $N_F4NG   $ST_F4   (Vthr ${VTHR} mV, max $FIT4_PER_CYCLE per cycle)"
             echo "Web copy  : $N_PUB PMT update(s)  -> $WEB_BASE"
             echo "Report    : last $ST_REPORT      next $ST_NEXT_REPORT"
             echo "Last cycle: $ST_LAST      Next cycle : $ST_NEXT"
@@ -323,6 +343,13 @@ cp_png '$w/waveformdist' '$pd'/waveformdist/*.png
 mkdir -p '$w/charge/ped' '$w/allpoints'
 cp_png '$w/charge/ped'   '$pd'/pedfit/*.png '$pd'/pedfit/*.csv
 cp_png '$w/allpoints'    '$pd'/allpoints/*.png
+if [ -d '$pd/fit4' ]; then                # fit4 analysis at the fixed thresholds (step 8)
+    mkdir -p '$w/fit4/charge' '$w/fit4/timing' '$w/fit4/summary'
+    cp_png '$w/fit4/charge'  '$pd'/fit4/charge/*.png
+    cp_png '$w/fit4/timing'  '$pd'/fit4/timing/*.png
+    cp_png '$w/fit4/summary' '$pd'/fit4/summary/*.png
+    cp_png '$w/fit4'         '$pd'/fit4/fit4_summary_*.csv
+fi
 mkdir -p '$w/plots'
 for d in '$pd'/theta*_phi*/plots; do      # per-point plots: same names in every point -> point prefix
     p=\$(basename "\$(dirname "\$d")")
@@ -339,7 +366,7 @@ EOF
         r=$(publish_pmt "${sp%%/*}" "${sp#*/}")
         if [[ "$r" == PUB_OK* ]]; then
             N_PUB=$(( N_PUB + 1 ))
-            log "[WEB]     $sp  -> aus_daily_check/$sp/{charge,charge/ped,timing,allpoints,waveformdist,plots}  (${r#PUB_OK:} files)"
+            log "[WEB]     $sp  -> aus_daily_check/$sp/{charge,charge/ped,timing,allpoints,waveformdist,plots,fit4}  (${r#PUB_OK:} files)"
         else
             log "[WEB NG]  $sp – ${r#PUB_NG:}"
         fi
@@ -430,6 +457,93 @@ EOF
             NEXT_REPORT=$(next_report)
         fi
         (( NEXT_REPORT > 0 )) && ST_NEXT_REPORT=$(date -d "@$NEXT_REPORT" '+%m/%d %H:%M') || ST_NEXT_REPORT="off"
+    }
+
+    # ---- step 8: fit4 analysis of the fixed-threshold ROOT files
+    fit4_point() {   # $1 scan  $2 pmt  $3 point -> AUS_FIT4_POINT_OK / _NG line
+        { remote_env; cat <<EOF
+python3 '$FIT4_PY' --pmt-dir '$SUKAP_OUT_BASE/$1/$2' --raw-dir '$SUKAP_RAW_BASE/caendigi/$1/$2' --point '$3' --vthr '$VTHR' 2>&1 | tail -3
+EOF
+        } | sbash 2>&1 | grep -E '^(AUS_FIT4_POINT_|REMOTE_ERR)' | tail -1
+    }
+    fit4_stage() {
+        [ -n "$VTHR" ] || return
+        local key sig jobtxt dt jid out a b c now t mt sp n=0 r
+        declare -A JOB PJ RST
+        local -a CAND=() READY=()
+        while IFS=$'\t' read -r key sig jobtxt dt; do
+            [[ "$key" =~ ^[^/]+/scan_([0-9]{8})_[0-9]{6}/[^/]+/theta-?[0-9]+_phi-?[0-9]+$ ]] || continue
+            [[ "${BASH_REMATCH[1]}" < "$MIN_DATE" ]] && continue
+            jid=""; [[ "$jobtxt" =~ Job[[:space:]]+([0-9]+) ]] && jid=${BASH_REMATCH[1]}
+            JOB[$key]=$jid
+        done < "$VSUBMIT_LIST"
+        for key in "${!JOB[@]}"; do
+            [ -n "${F4[$key]+x}" ] && [ "${F4[$key]}" = "${JOB[$key]}" ] && continue
+            (( ${F4NG[$key]:-0} >= MAX_NG )) && continue
+            CAND+=("$key")
+        done
+        (( ${#CAND[@]} )) || { ST_F4="nothing to do"; return; }
+        ST_STATE="fit4: checking jobs and ROOT files (${#CAND[@]} point(s))"; write_status
+        out=$( {
+            cat <<'EOS'
+pj=$(pjstat 2>&1); echo "PJSTAT_RC:$?"
+echo "$pj" | awk '$1 ~ /^[0-9]+/ {print "JOB", $1}'
+EOS
+            for key in "${CAND[@]}"; do
+                [[ "$key" =~ ^[^/]+/([^/]+)/([^/]+)/(.+)$ ]]
+                printf 'm=0; for t in %s; do x=$(stat -c %%Y "%s/%s/%s/outputs_$t/output_%s.root" 2>/dev/null) || { m=NONE; break; }; (( x > m )) && m=$x; done; echo "ROOT %s $m"\n' \
+                    "$VTAGS" "$SUKAP_OUT_BASE" "${BASH_REMATCH[1]}" "${BASH_REMATCH[2]}" "${BASH_REMATCH[3]}" "$key"
+            done
+            echo 'echo "NOW $(date +%s)"'
+        } | sbash 2>/dev/null)
+        grep -q '^PJSTAT_RC:0' <<< "$out" || { log "[FIT4]    cannot run pjstat on sukap – retry at the next cycle"; return; }
+        while read -r a b c; do
+            case "$a" in JOB) PJ[${b%%[*}]=1 ;; ROOT) RST[$b]=$c ;; NOW) now=$b ;; esac
+        done <<< "$out"
+        [[ "$now" =~ ^[0-9]+$ ]] || now=$(date +%s)
+        local nrun=0 nwait=0
+        for key in "${CAND[@]}"; do
+            jid=${JOB[$key]}
+            if [ -n "$jid" ] && [ -n "${PJ[$jid]}" ]; then nrun=$(( nrun + 1 )); continue; fi
+            mt=${RST[$key]:-NONE}
+            if [ "$mt" = NONE ]; then
+                if [ -n "$jid" ] && [ "${F4FAIL[$key]}" != "$jid" ]; then
+                    F4FAIL[$key]=$jid
+                    log "[FIT4 JOBFAIL] $key – job $jid finished but ROOT file(s) missing ($VTAGS) (see <PMT>/logs/${key##*/}_vthr.log)"
+                fi
+                continue
+            fi
+            (( now - mt < ROOT_SETTLE )) && { nwait=$(( nwait + 1 )); continue; }
+            READY+=("$key")
+        done
+        ST_F4="ready ${#READY[@]}   jobs running $nrun"
+        (( ${#READY[@]} )) || return
+        mapfile -t READY < <(printf '%s\n' "${READY[@]}" | sort)
+        log "[FIT4]    ${#READY[@]} point(s) ready (jobs running $nrun), max $FIT4_PER_CYCLE this cycle"
+        local nmax=$(( ${#READY[@]} < FIT4_PER_CYCLE ? ${#READY[@]} : FIT4_PER_CYCLE ))
+        for key in "${READY[@]}"; do
+            [ -f "$STOP_FILE" ] && break
+            (( n >= FIT4_PER_CYCLE )) && break
+            n=$(( n + 1 ))
+            maybe_report
+            [[ "$key" =~ ^[^/]+/([^/]+)/([^/]+)/(.+)$ ]]
+            local sc=${BASH_REMATCH[1]} pm=${BASH_REMATCH[2]} pt=${BASH_REMATCH[3]}
+            sp="$sc/$pm"
+            ST_STATE="fit4  ($n/$nmax this cycle, ${#READY[@]} ready)"
+            ST_CUR="$sp/$pt  (charge + timing fit at ${VTHR} mV)"; write_status
+            r=$(fit4_point "$sc" "$pm" "$pt")
+            if [[ "$r" == AUS_FIT4_POINT_OK* ]]; then
+                F4[$key]=${JOB[$key]}; unset 'F4NG[$key]'; N_F4=$(( N_F4 + 1 )); PUBQ[$sp]=1
+                printf '%s\t%s\t%s\n' "$key" "${JOB[$key]}" "$(date '+%F %T')" >> "$FIT4_LIST"
+                log "[FIT4]    $key  ${r#AUS_FIT4_POINT_OK $pt }"
+            else
+                F4NG[$key]=$(( ${F4NG[$key]:-0} + 1 )); N_F4NG=$(( N_F4NG + 1 ))
+                log "[FIT4 NG] $key – ${r:-no answer from sukap}   (attempt ${F4NG[$key]}/$MAX_NG, see <PMT>/fit4/logs/$pt.log)"
+                (( F4NG[$key] >= MAX_NG )) && log "[FIT4 GAVE UP] $key"
+            fi
+        done
+        ST_F4="ready $(( ${#READY[@]} - n ))   jobs running $nrun"
+        ST_CUR=""
     }
 
     cycle_once() {
@@ -536,7 +650,7 @@ EOS
         for k in "${!PM[@]}"; do [ -f "$STOP_FILE" ] && break; do_merge_plot "$k"; done
     fi
     if (( PUBLISH )); then
-        for k in "${!ANA[@]}" "${!WF[@]}"; do
+        for k in "${!ANA[@]}" "${!WF[@]}" "${!F4[@]}"; do
             [[ "$k" =~ ^[^/]+/(scan_([0-9]{8})_[0-9]{6}/[^/]+)/ ]] || continue
             [[ "${BASH_REMATCH[2]}" < "$MIN_DATE" ]] && continue
             PUBQ[${BASH_REMATCH[1]}]=1
@@ -550,6 +664,7 @@ EOS
     while [ ! -f "$STOP_FILE" ]; do
         local cstart; cstart=$(date +%s)
         cycle_once
+        [ -f "$STOP_FILE" ] || fit4_stage
         [ -f "$STOP_FILE" ] || waveform_stage
         [ -f "$STOP_FILE" ] || publish_pending
         ST_STATE="idle"
@@ -586,7 +701,8 @@ AUS analysis started  (PID $WPID)
   point  : sukap:$SUKAP_OUT_BASE/scan_.../<PMT>/thetaX_phiY/{charge,time,plots}/   (aus_run_point.sh -vcut $VCUT $POINT_OPTS)
   plots  : sukap:$SUKAP_OUT_BASE/scan_.../<PMT>/{charge,time}/
   wave   : sukap:$SUKAP_OUT_BASE/scan_.../<PMT>/waveformdist/   (max $WF_PER_CYCLE points per cycle)
-  web    : sukap:$WEB_BASE/scan_.../<PMT>/{charge,timing,waveformdist,plots}
+  web    : sukap:$WEB_BASE/scan_.../<PMT>/{charge,timing,waveformdist,plots,fit4}
+  fit4   : $( [ -n "$VTHR" ] && echo "Vthr ${VTHR} mV -> sukap:$SUKAP_OUT_BASE/scan_.../<PMT>/fit4/{charge,timing,summary}  (max $FIT4_PER_CYCLE points per cycle)" || echo off)
   cycle  : every $((INTERVAL/60)) min
   log    : $LOG_FILE
   report : $( [ -n "$REPORT_TIME" ] && echo "every day at ${REPORT_TIME:0:2}:${REPORT_TIME:2:2} -> $REPORT_DIR, $WEB_BASE/daily_report" || echo off)
