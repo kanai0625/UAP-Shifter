@@ -3,21 +3,27 @@
 
   python3 runners/aus_daily_report.py [--date YYYYMMDD]      (default: yesterday)
 
+The analysis shown is fit4 (fixed PMT thresholds --vthr, default 1.6 and 2.4 mV): 1113-AUSUAP-auto.sh step 8
+(runners/aus_fit4_point.py) + the per-PMT summary of 1129-AUSfit4-allpoint.sh (runners/aus_fit4_allpoint_anal.py).
+
 Scans  : <processed>/scan_YYYYMMDD_HHMMSS started on DATE (00:00 - 24:00), only scan / PMTs whose analysis is
-         finished:  measurement over (no new raw point for --quiet-min, 60 min), every measured point analysed,
-         merged plots + all-point images newer than the last point.
+         finished:  measurement over (no new raw point for --quiet-min, 60 min), every measured point analysed
+         by fit4, fit4/all_point summary newer than the last point.
          A scan / PMT that is not finished yet is listed on page 1 and goes into a later report
          (state: <out-dir>/reported_scans.json, scan/PMT -> report date or "pending").
          No change at all for --stale-hours (12 h) -> reported anyway, marked "incomplete".
 Pages  : 1  "AUS system DATE daily report": every scan / PMT (PMT #1 / #2 from pmt_ch), events per point, points
          2  environment monitor plot of the next day at ENV_TIME (09:00)
-         then for every finished scan / PMT (made by aus_merge_plot.py and aus_pmt_summary.py):
-           charge fit of all points, 4 x 4 per page        <PMT>/allpoints/allpoints_charge_<PMT>[_pN].png
-           timing fit (PMT) of all points, 4 x 4 per page  <PMT>/allpoints/allpoints_timing_<PMT>[_pN].png
-           3 gain: map (left), vs phi per theta + vs theta (right)   <PMT>/charge/gain{_map,,_theta}_<PMT>.png
-           4 relative QE: same                                       <PMT>/time/relative_QE{_map,,_theta}_<PMT>.png
-           5 TTS (FWHM) of the target PMT: same                      <PMT>/time/TTS{_map,,_theta}_<PMT>.png
-           timing fit (SiPM) of all points, 4 x 4 per page <PMT>/allpoints/allpoints_sipm_timing_<PMT>[_pN].png
+         then for every finished scan / PMT and every threshold <tag> (vthr1p6mV, vthr2p4mV), A = <PMT>/fit4/all_point:
+           charge fit of all points, 4 x 4 per page        A/allpoints_charge_<tag>_<PMT>[_pN].png
+           timing fit (PMT) of all points, 4 x 4 per page  A/allpoints_timing_<tag>_<PMT>[_pN].png
+           gain: map (left), vs phi per theta + vs theta (right)   A/gain_<tag>{_map,,_theta}_<PMT>.png
+           relative QE (charge-fit occupancy): same                A/relative_QE_<tag>{_map,,_theta}_<PMT>.png
+           TTS (FWHM) of the target PMT: same                      A/TTS_<tag>{_map,,_theta}_<PMT>.png
+           pedestal 1G / 2G fit of all points, 3 x 5 per page  <PMT>/fit4/ped_fit/allpoints_ped_<tag>_<PMT>[_pN].png
+           timing fit (SiPM) of all points (if made)       A/allpoints_sipm_timing_<tag>_<PMT>[_pN].png
+--rebuild: make the report of DATE again from scratch: only the scans started on DATE, finished or not
+           (not finished -> marked "incomplete"), nothing carried over from / to other days.
 Output : <out-dir>/AUS_daily_report_DATE.pdf
 """
 import argparse
@@ -69,10 +75,14 @@ def n_events(dat):
         return None
 
 
-def pmt_info(pmt_dir, raw_base, slot_map):
+def vtag(v):
+    return "vthr{:.1f}mV".format(float(v)).replace(".", "p")
+
+
+def pmt_info(pmt_dir, raw_base, slot_map, tags):
     serial, scan = pmt_dir.name, pmt_dir.parent.name
     ch = None
-    for y in sorted((pmt_dir / "configs").glob("*_raw2root.yaml")):
+    for y in sorted((pmt_dir / "configs").glob("*_raw2root*.yaml")):
         m = re.search(r"^pmt_ch:\s*(\d+)", y.read_text(errors="ignore"), re.M)
         if m:
             ch = int(m.group(1))
@@ -80,15 +90,15 @@ def pmt_info(pmt_dir, raw_base, slot_map):
     raws = sorted(Path(raw_base).glob("*/{}/{}".format(scan, serial)))
     measured = sorted(raws[0].glob("wavesave_theta*_phi*")) if raws else []
     nev = [n for n in (n_events(w / "wave0.dat") for w in measured) if n]
-    csvs = [c for c in (d / "charge" / "csv" / "aus_charge_results.csv" for d in pmt_dir.iterdir()
-                        if d.is_dir() and PT_RE.match(d.name)) if c.exists()]
+    f4 = pmt_dir / "fit4"
+    csvs = sorted(f4.glob("theta*_phi*_vthr_summary.csv"))                # one per point analysed by fit4
     t_raw = max((mtime(f) for w in measured for f in [w, *w.glob("*.dat")]), default=0)
     t_ana = max((mtime(c) for c in csvs), default=0)
-    t_log = max((mtime(f) for f in pmt_dir.glob("theta*_phi*.log")), default=0)
-    sums = [pmt_dir / "allpoints" / "allpoints_{}_{}.png".format(k, serial)
-            for k in ("charge", "timing", "sipm_timing")]
+    t_log = max((mtime(f) for f in (f4 / "logs").glob("theta*_phi*.log")), default=0)
+    sums = [f4 / "all_point" / "allpoints_{}_{}_{}.png".format(k, t, serial) for t in tags for k in ("charge", "timing")]
+    sums += [f4 / "ped_fit" / "allpoints_ped_{}_{}.png".format(t, serial) for t in tags]
     t_sum = min(mtime(f) for f in sums)                                   # 0 if one is missing
-    t_merge = mtime(pmt_dir / "charge" / "gain_{}.png".format(serial))
+    t_merge = min(mtime(f4 / "all_point" / "gain_{}_map_{}.png".format(t, serial)) for t in tags)
     return {"serial": serial, "scan": scan, "dir": pmt_dir, "ch": ch, "key": "{}/{}".format(scan, serial),
             "day": dt.datetime.strptime(scan[5:13], "%Y%m%d").date(),
             "slot": slot_map.get(ch) if ch is not None else None,
@@ -112,9 +122,9 @@ def unfinished(inf, now, quiet_min):
     if now - inf["t_raw"] < quiet_min * 60:
         return "still measuring (last point {})".format(dt.datetime.fromtimestamp(inf["t_raw"]).strftime("%m/%d %H:%M"))
     if inf["n_analysed"] < inf["n_measured"]:
-        return "{} of {} points analysed".format(inf["n_analysed"], inf["n_measured"])
+        return "{} of {} points analysed by fit4".format(inf["n_analysed"], inf["n_measured"])
     if inf["t_merge"] < inf["t_ana"] or inf["t_sum"] < inf["t_ana"]:
-        return "merged plots / all-point images not updated yet"
+        return "fit4 all-point summary not updated yet (1129-AUSfit4-allpoint.sh)"
     return None
 
 
@@ -137,8 +147,8 @@ def save_state(path, st):
 
 def pmt_dirs(scan_dir):
     return [d for d in sorted(scan_dir.iterdir())
-            if d.is_dir() and (any(PT_RE.match(x.name) for x in d.iterdir() if x.is_dir())
-                               or (d / "configs").is_dir())]
+            if d.is_dir() and ((d / "fit4").is_dir() or (d / "configs").is_dir()
+                               or any(PT_RE.match(x.name) for x in d.iterdir() if x.is_dir()))]
 
 
 def find_env(env_dir, day, hhmm):
@@ -209,8 +219,13 @@ def main():
     ap.add_argument("--stale-hours", type=float, default=12,
                     help="not finished but no change for this long -> reported anyway as incomplete (default 12 h)")
     ap.add_argument("--carry-days", type=int, default=7, help="pending scans older than this are dropped (default 7)")
+    ap.add_argument("--vthr", default="1.6,2.4", help="fit4 thresholds [mV] shown (default 1.6,2.4)")
+    ap.add_argument("--rebuild", action="store_true",
+                    help="make DATE again: only scans started on DATE, finished or not, no carry-over")
     ap.add_argument("--dpi", type=int, default=200)
     a = ap.parse_args()
+    vlist = [float(x) for x in a.vthr.split(",") if x.strip()]
+    tags = [vtag(v) for v in vlist]
 
     day = dt.datetime.strptime(a.date, "%Y%m%d").date() if a.date else dt.date.today() - dt.timedelta(days=1)
     dstr = day.strftime("%Y%m%d")
@@ -226,17 +241,17 @@ def main():
     # candidates: scans of this day (not yet in another report) + pending scans of earlier days
     #             + scans that an earlier run of this report already took over
     cands = []
-    for s in scans_of(a.processed, t0 - dt.timedelta(days=a.carry_days), t1):
+    for s in scans_of(a.processed, t0 if a.rebuild else t0 - dt.timedelta(days=a.carry_days), t1):
         for p in pmt_dirs(s):
             key = "{}/{}".format(s.name, p.name)
             st = state.get(key)
             mine = t0 <= dt.datetime.strptime(s.name[5:20], "%Y%m%d_%H%M%S") < t1
-            if st == dstr or (mine and st in (None, "pending")) or (not mine and st == "pending"):
-                cands.append(pmt_info(p, a.raw_base, slot_map))
+            if a.rebuild or st == dstr or (mine and st in (None, "pending")) or (not mine and st == "pending"):
+                cands.append(pmt_info(p, a.raw_base, slot_map, tags))
     infos, pending = [], []
     for inf in cands:
         why = unfinished(inf, now, a.quiet_min)
-        if why and now - inf["t_last"] >= a.stale_hours * 3600:
+        if why and (a.rebuild or now - inf["t_last"] >= a.stale_hours * 3600):
             inf["note"] = "incomplete: " + why          # nothing moves any more -> report what is there
             why = None
         if why:
@@ -246,20 +261,30 @@ def main():
             infos.append(inf)
     log.info("%s: %d scan/PMT(s) finished, %d not finished (%s - %s + pending)", day, len(infos), len(pending), t0, t1)
 
-    def files(inf):
-        d, s = inf["dir"], inf["serial"]
-        return [("charge fit, all points", d / "allpoints" / "allpoints_charge_{}.png".format(s)),
-                ("timing fit (target PMT), all points", d / "allpoints" / "allpoints_timing_{}.png".format(s)),
-                ("timing fit (SiPM), all points", d / "allpoints" / "allpoints_sipm_timing_{}.png".format(s))]
+    def files(inf, tag):
+        A, P, s = inf["dir"] / "fit4" / "all_point", inf["dir"] / "fit4" / "ped_fit", inf["serial"]
+        return [("charge fit, all points", A / "allpoints_charge_{}_{}.png".format(tag, s)),
+                ("timing fit (target PMT), all points", A / "allpoints_timing_{}_{}.png".format(tag, s)),
+                ("pedestal: mirrored data, 1G and 2G fit, all points", P / "allpoints_ped_{}_{}.png".format(tag, s)),
+                ("timing fit (SiPM), all points", A / "allpoints_sipm_timing_{}_{}.png".format(tag, s))]
+
+    def n_pmt_pages(inf):
+        n = 0
+        for t in tags:
+            fl = files(inf, t)
+            n += sum(n_pages(f) for _, f in fl[:3]) + 3 + (n_pages(fl[3]) if fl[3][1].exists() else 0)
+        return n
 
     R = Report(a.dpi)
     # ---- page 1: title
     fig = R.new()
     fig.text(0.5, 0.90, "AUS system {} daily report".format(dstr), ha="center",
              fontsize=26, fontweight="bold", color=INK)
-    fig.text(0.5, 0.845, "scans started {} – {} (analysis finished)      created {}".format(
-        t0.strftime("%Y-%m-%d %H:%M"), t1.strftime("%Y-%m-%d %H:%M"), dt.datetime.now().strftime("%Y-%m-%d %H:%M")),
-        ha="center", fontsize=11, color=INK2)
+    fig.text(0.5, 0.845, "scans started {} – {} (analysis finished)      created {}{}".format(
+        t0.strftime("%Y-%m-%d %H:%M"), t1.strftime("%Y-%m-%d %H:%M"), dt.datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "   (rebuilt)" if a.rebuild else ""), ha="center", fontsize=11, color=INK2)
+    fig.text(0.5, 0.815, "analysis: fit4 (mirrored pedestal + SPE, 2PE = SPE (x) SPE), fixed PMT thresholds {} mV".format(
+        " and ".join("{:g}".format(v) for v in vlist)), ha="center", fontsize=10, color=INK2)
     n_lines = len(infos) + len(pending)
     big = n_lines <= 5
     y, page = 0.76, 3
@@ -274,7 +299,7 @@ def main():
             ev = "{:,} events/point".format(inf["nev_min"])
         else:
             ev = "{:,}–{:,} events/point".format(inf["nev_min"], inf["nev_max"])
-        np_ = sum(n_pages(f) for _, f in files(inf)) + 3
+        np_ = n_pmt_pages(inf)
         inf["pages"] = (page, page + np_ - 1)
         page += np_
         extra = []
@@ -329,15 +354,20 @@ def main():
             R.image(f, right_bottom, (0.49, 0.04, 0.50, 0.44), str(right_bottom))
             R.add(f)
 
-        (tc, fc), (tt, ft), (tsp, fsp) = files(inf)
-        single(tc, fc)
-        single(tt, ft)
-        for t, sub, q in (("gain", "charge", "gain"), ("relative QE", "time", "relative_QE"),
-                          ("TTS (FWHM, target PMT)", "time", "TTS")):
-            trio("{} map / {} vs phi and vs theta".format(t, t.split(" (")[0]),
-                 d / sub / "{}_map_{}.png".format(q, s), d / sub / "{}_{}.png".format(q, s),
-                 d / sub / "{}_theta_{}.png".format(q, s))
-        single(tsp, fsp)
+        A = d / "fit4" / "all_point"
+        for v, tag in zip(vlist, tags):
+            lab = "  [fit4, {:g} mV]".format(v)
+            (tc, fc), (tt, ft), (tp, fp), (tsp, fsp) = files(inf, tag)
+            single(tc + lab, fc)
+            single(tt + lab, ft)
+            for t, q in (("gain", "gain"), ("relative QE (charge-fit occupancy)", "relative_QE"),
+                         ("TTS (FWHM, target PMT)", "TTS")):
+                trio("{} map / {} vs phi and vs theta{}".format(t, t.split(" (")[0], lab),
+                     A / "{}_{}_map_{}.png".format(q, tag, s), A / "{}_{}_{}.png".format(q, tag, s),
+                     A / "{}_{}_theta_{}.png".format(q, tag, s))
+            single(tp + lab, fp)
+            if fsp.exists():
+                single(tsp + lab, fsp)
 
     out = out_dir / "AUS_daily_report_{}.pdf".format(dstr)
     R.save(out)

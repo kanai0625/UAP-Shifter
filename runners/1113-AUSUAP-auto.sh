@@ -45,7 +45,9 @@
 #         WEB_BASE/scan_.../<PMT>/allpoints/     allpoints_{charge,timing,sipm_timing}_<PMT>.png
 #       (file names unchanged; WEB_BASE = /home/hkpd/public_html/precalib/aus_daily_check)
 #    7. every day at REPORT_TIME (09:30): daily report of yesterday (scans started yesterday 00:00 .. 24:00)
+#         content = the fit4 analysis (step 8 + 1129-AUSfit4-allpoint.sh) at VTHR (1.6 and 2.4 mV)
 #         only scan / PMTs whose analysis is finished; the others are listed and go into a later report
+#         command "rebuild YYYYMMDD [YYYYMMDD]" = make the reports of these days again (--rebuild), one per day
 #         runners/aus_daily_report.py -> REPORT_DIR/AUS_daily_report_YYYYMMDD.pdf (YYYYMMDD = yesterday)
 #         + copy to WEB_BASE/daily_report/        (command "report [YYYYMMDD]" = make it now)
 #    8. fit4 analysis (the work21 charge + timing fit) at the fixed PMT thresholds VTHR (default 1.6, 2.4 mV),
@@ -61,7 +63,7 @@
 #  Analysed points are remembered (ANA_LIST, with the job id) and never redone,
 #  unless the point is submitted again (new job id).
 #
-#  While running, type in this terminal:  status | log | report [YYYYMMDD] | quit | help
+#  While running, type in this terminal:  status | log | report [YYYYMMDD] | rebuild YYYYMMDD [YYYYMMDD] | quit | help
 # =====================================================================
 
 # ============================ Settings ===============================
@@ -88,7 +90,7 @@ WF_PER_CYCLE=${WF_PER_CYCLE:-10}    # waveform points per cycle (root2csv of new
 WEB_BASE="/home/hkpd/public_html/precalib/aus_daily_check"
 VTHR="${VTHR-1.6,2.4}"              # fixed PMT thresholds [mV] of the fit4 analysis (same as 1113-AUSjobsubmission.sh; "" = off)
 FIT4_PY="$UAP_DIR/runners/aus_fit4_point.py"
-FIT4_PER_CYCLE=${FIT4_PER_CYCLE:-30}   # fit4 points per cycle (the backlog of old scans is done over several cycles)   # PNG copies: <base>/scan_.../<PMT>/{charge,timing,waveformdist}
+FIT4_PER_CYCLE=${FIT4_PER_CYCLE:-30}   # fit4 points per cycle (the backlog of old scans is done over several cycles)
 
 REPORT_TIME="0930"                  # daily report every day at HHMM (-report-time HHMM, -no-report)
 REPORT_DIR="/disk03/hk04/precalib/production/aus/daily_report"   # AUS_daily_report_YYYYMMDD.pdf
@@ -416,12 +418,12 @@ EOF
     }
 
     # daily report: $1 YYYYMMDD (night) -> PDF on sukap + copy to WEB_BASE/daily_report
-    make_report() {
-        local d=$1 r
-        ST_STATE="daily report $d"; ST_CUR=""; write_status
+    make_report() {     # $1 YYYYMMDD  $2 "--rebuild" (optional)
+        local d=$1 rb=$2 r
+        ST_STATE="daily report $d${rb:+ (rebuild)}"; ST_CUR=""; write_status
         r=$( { remote_env; cat <<EOF
-python3 '$REPORT_PY' --date '$d' --processed '$SUKAP_OUT_BASE' --raw-base '$SUKAP_RAW_BASE' \
-    --env-dir '$ENV_PLOT_DIR' --out-dir '$REPORT_DIR' --slot-map '$SLOT_MAP' > '$REPORT_DIR/report_$d.log' 2>&1
+python3 '$REPORT_PY' --date '$d' --processed '$SUKAP_OUT_BASE' --raw-base '$SUKAP_RAW_BASE' $rb \
+    --vthr '${VTHR:-1.6,2.4}' --env-dir '$ENV_PLOT_DIR' --out-dir '$REPORT_DIR' --slot-map '$SLOT_MAP' > '$REPORT_DIR/report_$d.log' 2>&1
 r=\$(grep '^DAILY_REPORT_DONE' '$REPORT_DIR/report_$d.log' | tail -1)
 if [ -n "\$r" ]; then
     mkdir -p '$WEB_BASE/daily_report' && cp -p '$REPORT_DIR/AUS_daily_report_$d.pdf' '$WEB_BASE/daily_report/' \
@@ -434,7 +436,7 @@ EOF
         } | sbash 2>&1 | grep -E '^REP_' | tail -1)
         ST_REPORT="$d ($(date '+%m/%d %H:%M'))"
         if [[ "$r" == REP_OK* ]]; then
-            log "[REPORT]  $d  -> $REPORT_DIR/AUS_daily_report_$d.pdf, aus_daily_check/daily_report/  (${r#REP_OK:})"
+            log "[REPORT]  $d${rb:+ (rebuild)}  -> $REPORT_DIR/AUS_daily_report_$d.pdf, aus_daily_check/daily_report/  (${r#REP_OK:})"
         else
             ST_REPORT+=" NG"; log "[REPORT NG] $d – ${r#REP_NG:}  (see $REPORT_DIR/report_$d.log)"
         fi
@@ -449,8 +451,17 @@ EOF
         local d
         if [ -f "$REPORT_FILE" ]; then
             d=$(cat "$REPORT_FILE"); rm -f "$REPORT_FILE"
-            [[ "$d" =~ ^[0-9]{8}$ ]] || d=$(date -d yesterday +%Y%m%d)
-            make_report "$d"
+            if [[ "$d" =~ ^rebuild\ ([0-9]{8})\ ([0-9]{8})$ ]]; then        # "rebuild D1 D2": every day D1..D2
+                local d1=${BASH_REMATCH[1]} d2=${BASH_REMATCH[2]}
+                log "[REBUILD] daily reports $d1 .. $d2"
+                while [[ ! "$d1" > "$d2" ]] && [ ! -f "$STOP_FILE" ]; do
+                    make_report "$d1" "--rebuild"
+                    d1=$(date -d "$d1 + 1 day" +%Y%m%d)
+                done
+            else
+                [[ "$d" =~ ^[0-9]{8}$ ]] || d=$(date -d yesterday +%Y%m%d)
+                make_report "$d"
+            fi
         fi
         if (( NEXT_REPORT > 0 && $(date +%s) >= NEXT_REPORT )); then
             make_report "$(date -d yesterday +%Y%m%d)"
@@ -706,7 +717,7 @@ AUS analysis started  (PID $WPID)
   cycle  : every $((INTERVAL/60)) min
   log    : $LOG_FILE
   report : $( [ -n "$REPORT_TIME" ] && echo "every day at ${REPORT_TIME:0:2}:${REPORT_TIME:2:2} -> $REPORT_DIR, $WEB_BASE/daily_report" || echo off)
-Commands:  status | log | report [YYYYMMDD] | quit | help
+Commands:  status | log | report [YYYYMMDD] | rebuild YYYYMMDD [YYYYMMDD] | quit | help
 EOF
 
 if [ -t 0 ]; then
@@ -716,6 +727,11 @@ if [ -t 0 ]; then
             case "$cmd" in
                 status|s|st)   cat "$STATUS_FILE" 2>/dev/null || echo "starting..." ;;
                 log|l)         tail -n 30 "$LOG_FILE" ;;
+                rebuild\ *)    set -- $cmd; d1=$2; d2=${3:-$2}
+                               if [[ "$d1" =~ ^[0-9]{8}$ && "$d2" =~ ^[0-9]{8}$ ]] && [[ ! "$d1" > "$d2" ]]; then
+                                   echo "rebuild $d1 $d2" > "$REPORT_FILE"
+                                   echo "daily reports $d1 .. $d2 are made again after the current step (one per day)"
+                               else echo "usage: rebuild YYYYMMDD [YYYYMMDD]"; fi ;;
                 report|report\ *)
                                d=${cmd#report}; d=${d// /}
                                [ -z "$d" ] && d=$(date -d yesterday +%Y%m%d)
@@ -727,9 +743,10 @@ if [ -t 0 ]; then
                                cleanup; echo "Stopped."; exit 0 ;;
                 help|h|"?")    echo "status : show the status      log  : last 30 log lines"
                                echo "report [YYYYMMDD] : make the daily report of that night now (default: yesterday)"
+                               echo "rebuild YYYYMMDD [YYYYMMDD] : make the reports of these days again from scratch"
                                echo "quit   : stop (after the current point)" ;;
                 "")            ;;
-                *)             echo "unknown command '$cmd'  (status | log | report [YYYYMMDD] | quit | help)" ;;
+                *)             echo "unknown command '$cmd'  (status | log | report [YYYYMMDD] | rebuild D1 [D2] | quit | help)" ;;
             esac
             printf '> '
         fi
