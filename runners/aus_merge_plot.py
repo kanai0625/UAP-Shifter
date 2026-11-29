@@ -29,9 +29,14 @@ from matplotlib.colors import LinearSegmentedColormap, TwoSlopeNorm, Normalize  
 logging.basicConfig(level=logging.INFO, format="[%(asctime)s][merge_plot][%(levelname)s] %(message)s")
 log = logging.getLogger("merge_plot")
 
-pmt_dir = Path(sys.argv[1])
-serial = sys.argv[2]
-SCAN = pmt_dir.parent.name
+pmt_dir, serial, SCAN = None, "", ""     # set by setup() (also used when imported, e.g. aus_fit4_allpoint_anal.py)
+
+
+def setup(pmt_dir_, serial_, scan_=None):
+    global pmt_dir, serial, SCAN
+    pmt_dir = Path(pmt_dir_)
+    serial = serial_
+    SCAN = scan_ or pmt_dir.parent.name
 
 # theta rings: fixed colour order (validated categorical order), theta = 0 is the black reference
 RING_COLORS = ["#2a78d6", "#eb6834", "#1baf7a", "#eda100", "#e87ba4", "#008300", "#6250d6", "#e34948"]
@@ -205,62 +210,68 @@ def plot_set(out_dir, df, y_col, e_col, y_label, what, stem, relative_plot):
     log.info("plot -> %s/{%s,%s_map,%s_theta}_%s.png", out_dir, stem, stem, stem, serial)
 
 
-# ---- charge: gain, relative gain
-dfc = load("charge", "aus_charge_results.csv")
-if dfc is not None:
-    ref = ref_index(dfc)
-    if ref is None:
-        log.warning("charge: theta = 0 not analysed yet -> relative gain is NaN")
-    gcol = "gain_pedestal_subtracted" if "gain_pedestal_subtracted" in dfc.columns else "gain"
-    gerr = gcol + "_err"
-    relative(dfc, col(dfc, gcol), col(dfc, gerr), ref, "relative_gain")
-    out = pmt_dir / "charge"
-    out.mkdir(parents=True, exist_ok=True)
-    dfc.to_csv(out / "aus_charge_results.csv", index=False)
-    log.info("charge: %d point(s) -> %s", len(dfc), out / "aus_charge_results.csv")
-    plot_set(out, dfc, gcol, gerr if gerr in dfc.columns else "",
-             "Gain" + (" (pedestal subtracted)" if gcol != "gain" else ""), "Gain", "gain", False)
-    plot_set(out, dfc, "relative_gain", "relative_gain_err", "Relative gain", "Relative gain", "relative_gain", True)
-else:
-    log.info("charge: no point CSV yet")
-
-# ---- time: relative QE (relative_de), arrival time, TTS (FWHM), late fraction
-dft = load("time", "aus_results.csv")
-if dft is not None:
-    ref = ref_index(dft)
-    if ref is None:
-        log.warning("time: theta = 0 not analysed yet -> relative QE is NaN")
-    sy, se = col(dft, "sig_yield"), col(dft, "sig_err")
-    relative(dft, sy, se, ref, "rel_yield")
-    use_sipm = np.isfinite(col(dft, "sipm_sig_yield")).any()
-    if use_sipm:
-        py, pe = col(dft, "sipm_sig_yield"), col(dft, "sipm_sig_err")
-        relative(dft, py, pe, ref, "rel_sipm_yield")
-        with np.errstate(divide="ignore", invalid="ignore"):
-            ratio = sy / py
-            ratio_err = np.abs(ratio) * np.sqrt((se / sy) ** 2 + (pe / py) ** 2)
-        relative(dft, ratio, ratio_err, ref, "relative_norm")
-        src = "relative_norm"
+def main():
+    setup(sys.argv[1], sys.argv[2])
+    # ---- charge: gain, relative gain
+    dfc = load("charge", "aus_charge_results.csv")
+    if dfc is not None:
+        ref = ref_index(dfc)
+        if ref is None:
+            log.warning("charge: theta = 0 not analysed yet -> relative gain is NaN")
+        gcol = "gain_pedestal_subtracted" if "gain_pedestal_subtracted" in dfc.columns else "gain"
+        gerr = gcol + "_err"
+        relative(dfc, col(dfc, gcol), col(dfc, gerr), ref, "relative_gain")
+        out = pmt_dir / "charge"
+        out.mkdir(parents=True, exist_ok=True)
+        dfc.to_csv(out / "aus_charge_results.csv", index=False)
+        log.info("charge: %d point(s) -> %s", len(dfc), out / "aus_charge_results.csv")
+        plot_set(out, dfc, gcol, gerr if gerr in dfc.columns else "",
+                 "Gain" + (" (pedestal subtracted)" if gcol != "gain" else ""), "Gain", "gain", False)
+        plot_set(out, dfc, "relative_gain", "relative_gain_err", "Relative gain", "Relative gain", "relative_gain", True)
     else:
-        dft["relative_norm"], dft["relative_norm_err"], dft["relative_norm_ref_err"] = np.nan, np.nan, np.nan
-        src = "rel_yield"
-    dft["relative_de"] = dft[src]
-    dft["relative_de_err"] = dft[src + "_err"]
-    dft["relative_de_ref_err"] = dft[src + "_ref_err"]
-    out = pmt_dir / "time"
-    out.mkdir(parents=True, exist_ok=True)
-    dft.to_csv(out / "aus_results.csv", index=False)
-    log.info("time: %d point(s) -> %s  (SiPM normalised: %s)", len(dft), out / "aus_results.csv", use_sipm)
-    plot_set(out, dft, "relative_de", "relative_de_err", "Relative QE" + (" (SiPM normalized)" if use_sipm else ""),
-             "Relative QE (prompt EMG yield)", "relative_QE", True)
-    plot_set(out, dft, "mu", "mu_err", "Arrival time (ns)  [PMT - laser trigger, EMG mu]", "Arrival time",
-             "arrival_time", False)
-    tcol = "FWHM_signal" if "FWHM_signal" in dft.columns else "FWHM"
-    plot_set(out, dft, tcol, "", "TTS FWHM (ns)",
-             "TTS (FWHM of the prompt EMG)" if tcol != "FWHM" else "TTS (FWHM of the timing fit)", "TTS", False)
-    if "late_fraction" in dft.columns:
-        plot_set(out, dft, "late_fraction", "", "Late-pulse fraction  N_late / (N_prompt + N_late)",
-                 "Late-pulse fraction", "late_fraction", False)
-else:
-    log.info("time: no point CSV yet")
-print("MERGE_PLOT_DONE")
+        log.info("charge: no point CSV yet")
+
+    # ---- time: relative QE (relative_de), arrival time, TTS (FWHM), late fraction
+    dft = load("time", "aus_results.csv")
+    if dft is not None:
+        ref = ref_index(dft)
+        if ref is None:
+            log.warning("time: theta = 0 not analysed yet -> relative QE is NaN")
+        sy, se = col(dft, "sig_yield"), col(dft, "sig_err")
+        relative(dft, sy, se, ref, "rel_yield")
+        use_sipm = np.isfinite(col(dft, "sipm_sig_yield")).any()
+        if use_sipm:
+            py, pe = col(dft, "sipm_sig_yield"), col(dft, "sipm_sig_err")
+            relative(dft, py, pe, ref, "rel_sipm_yield")
+            with np.errstate(divide="ignore", invalid="ignore"):
+                ratio = sy / py
+                ratio_err = np.abs(ratio) * np.sqrt((se / sy) ** 2 + (pe / py) ** 2)
+            relative(dft, ratio, ratio_err, ref, "relative_norm")
+            src = "relative_norm"
+        else:
+            dft["relative_norm"], dft["relative_norm_err"], dft["relative_norm_ref_err"] = np.nan, np.nan, np.nan
+            src = "rel_yield"
+        dft["relative_de"] = dft[src]
+        dft["relative_de_err"] = dft[src + "_err"]
+        dft["relative_de_ref_err"] = dft[src + "_ref_err"]
+        out = pmt_dir / "time"
+        out.mkdir(parents=True, exist_ok=True)
+        dft.to_csv(out / "aus_results.csv", index=False)
+        log.info("time: %d point(s) -> %s  (SiPM normalised: %s)", len(dft), out / "aus_results.csv", use_sipm)
+        plot_set(out, dft, "relative_de", "relative_de_err", "Relative QE" + (" (SiPM normalized)" if use_sipm else ""),
+                 "Relative QE (prompt EMG yield)", "relative_QE", True)
+        plot_set(out, dft, "mu", "mu_err", "Arrival time (ns)  [PMT - laser trigger, EMG mu]", "Arrival time",
+                 "arrival_time", False)
+        tcol = "FWHM_signal" if "FWHM_signal" in dft.columns else "FWHM"
+        plot_set(out, dft, tcol, "", "TTS FWHM (ns)",
+                 "TTS (FWHM of the prompt EMG)" if tcol != "FWHM" else "TTS (FWHM of the timing fit)", "TTS", False)
+        if "late_fraction" in dft.columns:
+            plot_set(out, dft, "late_fraction", "", "Late-pulse fraction  N_late / (N_prompt + N_late)",
+                     "Late-pulse fraction", "late_fraction", False)
+    else:
+        log.info("time: no point CSV yet")
+    print("MERGE_PLOT_DONE")
+
+
+if __name__ == "__main__":
+    main()
