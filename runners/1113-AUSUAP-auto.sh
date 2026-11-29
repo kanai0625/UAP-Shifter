@@ -3,7 +3,7 @@
 #  1113-AUSUAP-auto.sh  –  automatic AUS point analysis + PMT plots (branch 1116)
 #  Run on : Shifter PC (precalib@10.200.102.69), next to 1113-AUSjobsubmission.sh
 #
-#  Usage :  ./1113-AUSUAP-auto.sh [-date YYYYMMDD] [-replot] [-publish] [-report-time HHMM | -no-report]
+#  Usage :  ./1113-AUSUAP-auto.sh [-date YYYYMMDD] [-replot] [-publish] [-no-report]
 #           ./1113-AUSUAP-auto.sh status      (show the status from another terminal)
 #
 #  Input  : SUBMIT_LIST written by 1113-AUSjobsubmission.sh (point + PJM job id of aus_raw2root.py)
@@ -44,9 +44,12 @@
 #         WEB_BASE/scan_.../<PMT>/charge/ped/    pedfit/*.png + ped_<PMT>.csv
 #         WEB_BASE/scan_.../<PMT>/allpoints/     allpoints_{charge,timing,sipm_timing}_<PMT>.png
 #       (file names unchanged; WEB_BASE = /home/hkpd/public_html/precalib/aus_daily_check)
-#    7. every day at REPORT_TIME (09:30): daily report of yesterday (scans started yesterday 00:00 .. 24:00)
-#         content = the fit4 analysis (step 8 + 1129-AUSfit4-allpoint.sh) at VTHR (1.6 and 2.4 mV)
-#         only scan / PMTs whose analysis is finished; the others are listed and go into a later report
+#    7. daily report of a day (scans started DAY 00:00 .. 24:00) AS SOON AS ITS ANALYSIS IS FINISHED:
+#         every REPORT_CHECK_MIN (30 min) the days yesterday .. REPORT_LOOKBACK days back that have no report yet
+#         are checked (aus_daily_report.py --check); ready = every scan / PMT of the day analysed by fit4 and its
+#         maps updated by 1129-AUSfit4-allpoint.sh (a scan that has not changed for 12 h is taken as "incomplete")
+#         content = gain, relative gain, relative QE, TTS (map, vs phi, vs theta) of fit4 at VTHR (1.6 and 2.4 mV)
+#         made days: REPORT_DONE_LIST
 #         command "rebuild YYYYMMDD [YYYYMMDD]" = make the reports of these days again (--rebuild), one per day
 #         runners/aus_daily_report.py -> REPORT_DIR/AUS_daily_report_YYYYMMDD.pdf (YYYYMMDD = yesterday)
 #         + copy to WEB_BASE/daily_report/        (command "report [YYYYMMDD]" = make it now)
@@ -92,7 +95,9 @@ VTHR="${VTHR-1.6,2.4}"              # fixed PMT thresholds [mV] of the fit4 anal
 FIT4_PY="$UAP_DIR/runners/aus_fit4_point.py"
 FIT4_PER_CYCLE=${FIT4_PER_CYCLE:-30}   # fit4 points per cycle (the backlog of old scans is done over several cycles)
 
-REPORT_TIME="0930"                  # daily report every day at HHMM (-report-time HHMM, -no-report)
+REPORT_ON=1                         # -no-report: no daily report
+REPORT_CHECK_MIN=${REPORT_CHECK_MIN:-30}   # [min] between "is the report of the day ready?" checks
+REPORT_LOOKBACK=${REPORT_LOOKBACK:-3}      # days back that are still checked (yesterday = 1)
 REPORT_DIR="/disk03/hk04/precalib/production/aus/daily_report"   # AUS_daily_report_YYYYMMDD.pdf
 ENV_PLOT_DIR="/disk03/hk04/precalib/production/env/plot"         # ENV plots of 1115-ENVbackup.sh (page 2: 09:00)
 SLOT_MAP="${SLOT_MAP:-3:1,5:2}"     # pmt_ch -> PMT #1 / #2 on the first report page
@@ -108,6 +113,7 @@ ANA_LIST="$LOG_DIR/AUSana_raw2root_done.list"            # key<TAB>job id<TAB>da
 WF_LIST="$LOG_DIR/AUSwave_done.list"            # key<TAB>date   (waveform 2D plots made)
 VSUBMIT_LIST="$LOG_DIR/AUSjobs_vthr_submitted.list"     # written by 1113-AUSjobsubmission.sh (fixed-threshold jobs)
 FIT4_LIST="$LOG_DIR/AUSana_fit4_done.list"              # key<TAB>job id<TAB>date
+REPORT_DONE_LIST="$LOG_DIR/AUSreport_done.list"         # YYYYMMDD<TAB>made at  (daily reports made)
 STATUS_FILE="/tmp/precal_AUSana.status"
 STOP_FILE="/tmp/precal_AUSana.stop"
 REPORT_FILE="/tmp/precal_AUSana.report"   # "report" command: date of the report to make now
@@ -120,12 +126,12 @@ SUKAP_COMMON="-p $SUKAP_PORT -o StrictHostKeyChecking=no -o ConnectTimeout=10 -o
 sbash() { sshpass -e ssh $SUKAP_COMMON "$SUKAP_USER@$SUKAP_HOST" 'bash -s' 7>&-; }
 usage() {
     cat <<EOF
-Usage:  $0 [-date YYYYMMDD] [-replot] [-publish] [-report-time HHMM | -no-report]
+Usage:  $0 [-date YYYYMMDD] [-replot] [-publish] [-no-report]
         $0 status
   -date YYYYMMDD   only scans scan_YYYYMMDD_* on/after this date (default: all submitted points)
   -replot          remake merged CSVs + plots for every PMT once at start (and copy them to the web dir)
   -publish         copy the PNGs of every analysed PMT to the web dir once at start
-  -report-time HHMM  daily report time (default ${REPORT_TIME:0:2}:${REPORT_TIME:2:2});  -no-report: no daily report
+  -no-report       no daily report (default: the report of a day is made as soon as its analysis is finished)
   status           print the status of the running analysis
 Env overrides: VCUT POINT_OPTS PMT_CH_CANDIDATES WF_OPTS WF_PER_CYCLE INTERVAL ROOT_SETTLE  VTHR (1.6,2.4; "" = off) FIT4_PER_CYCLE
 EOF
@@ -154,15 +160,12 @@ while [ $# -gt 0 ]; do
         -date|--date) DATE_OPT="$2"; shift 2 ;;
         -replot|--replot) REPLOT=1; shift ;;
         -publish|--publish) PUBLISH=1; shift ;;
-        -report-time|--report-time) REPORT_TIME="${2/:/}"; shift 2 ;;
-        -no-report|--no-report) REPORT_TIME=""; shift ;;
+        -report-time|--report-time) echo "NOTE: -report-time is not used any more (report as soon as the day is analysed)"; shift 2 ;;
+        -no-report|--no-report) REPORT_ON=0; shift ;;
         -h|--help|help) usage; exit 0 ;;
         *) echo "Unknown option: $1"; usage; exit 1 ;;
     esac
 done
-if [ -n "$REPORT_TIME" ] && ! [[ "$REPORT_TIME" =~ ^([01][0-9]|2[0-3])[0-5][0-9]$ ]]; then
-    echo "-report-time must be HHMM (got '$REPORT_TIME')"; exit 1
-fi
 if [ -n "$DATE_OPT" ]; then
     [[ "$DATE_OPT" =~ ^[0-9]{8}$ ]] || { echo "-date must be YYYYMMDD (got '$DATE_OPT')"; exit 1; }
     MIN_DATE=$DATE_OPT
@@ -180,6 +183,9 @@ flock -n 7 || { echo "1113-AUSUAP-auto.sh is already running.  (./1113-AUSUAP-au
 [ -z "$VTHR" ] || [[ "$VTHR" =~ ^[0-9.]+(,[0-9.]+)*$ ]] || { echo "VTHR must be like 1.6,2.4 (got '$VTHR')"; exit 1; }
 VTAGS=""; for v in ${VTHR//,/ }; do VTAGS+="$(printf 'vthr%.1fmV' "$v" | tr . p) "; done     # 1.6 -> vthr1p6mV
 mkdir -p "$LOG_DIR"; touch "$ANA_LIST" "$WF_LIST" "$VSUBMIT_LIST" "$FIT4_LIST"; rm -f "$STOP_FILE" "$REPORT_FILE"
+if [ ! -f "$REPORT_DONE_LIST" ]; then           # first start: older days keep their reports (rebuild command: again)
+    for (( k=REPORT_LOOKBACK; k>=2; k-- )); do printf '%s\tbefore\n' "$(date -d "$k days ago" +%Y%m%d)"; done > "$REPORT_DONE_LIST"
+fi
 [ -s "$SUBMIT_LIST" ] || echo "NOTE: $SUBMIT_LIST is empty – has 1113-AUSjobsubmission.sh submitted anything?"
 
 read -rsp "Password for $SUKAP_USER@$SUKAP_HOST (sukap): " SUKAP_PASS; echo
@@ -231,7 +237,9 @@ worker() {
 
     ST_STATE="idle"; ST_LAST="-"; ST_NEXT="-"; ST_CUR=""
     ST_RUNNING=0; ST_READY=0; ST_WAITROOT=0; N_DONE=0; N_NG=0; N_PLOT=0; N_FAIL=0
-    ST_WFLEFT=0; N_WF=0; N_WFNG=0; N_PUB=0; N_F4=0; N_F4NG=0; ST_F4="-"; ST_REPORT="-"; ST_NEXT_REPORT="-"; NEXT_REPORT=0
+    ST_WFLEFT=0; N_WF=0; N_WFNG=0; N_PUB=0; N_F4=0; N_F4NG=0; ST_F4="-"; ST_REPORT="-"; ST_NEXT_REPORT="-"; NEXT_CHECK=0; ST_RWAIT=""
+    declare -A REPDONE RWAITMSG
+    while IFS=$'\t' read -r k rest; do [ -n "$k" ] && REPDONE[$k]=1; done < "$REPORT_DONE_LIST"
 
     write_status() {
         {
@@ -245,7 +253,8 @@ worker() {
             echo "Waveform  : done $N_WF   NG $N_WFNG   left $ST_WFLEFT   (max $WF_PER_CYCLE per cycle)"
             [ -n "$VTHR" ] && echo "fit4      : done $N_F4   NG $N_F4NG   $ST_F4   (Vthr ${VTHR} mV, max $FIT4_PER_CYCLE per cycle)"
             echo "Web copy  : $N_PUB PMT update(s)  -> $WEB_BASE"
-            echo "Report    : last $ST_REPORT      next $ST_NEXT_REPORT"
+            echo "Report    : last $ST_REPORT      next check $ST_NEXT_REPORT"
+            [ -n "$ST_RWAIT" ] && echo "            waiting: $ST_RWAIT"
             echo "Last cycle: $ST_LAST      Next cycle : $ST_NEXT"
             echo "Log       : $LOG_FILE"
             echo "Recent    :"
@@ -437,17 +446,20 @@ EOF
         ST_REPORT="$d ($(date '+%m/%d %H:%M'))"
         if [[ "$r" == REP_OK* ]]; then
             log "[REPORT]  $d${rb:+ (rebuild)}  -> $REPORT_DIR/AUS_daily_report_$d.pdf, aus_daily_check/daily_report/  (${r#REP_OK:})"
+            [ -n "${REPDONE[$d]}" ] || printf '%s\t%s\n' "$d" "$(date '+%F %T')" >> "$REPORT_DONE_LIST"
+            REPDONE[$d]=1
         else
             ST_REPORT+=" NG"; log "[REPORT NG] $d – ${r#REP_NG:}  (see $REPORT_DIR/report_$d.log)"
         fi
     }
-    next_report() {
-        [ -n "$REPORT_TIME" ] || { echo 0; return; }
-        local t; t=$(date -d "today ${REPORT_TIME:0:2}:${REPORT_TIME:2:2}" +%s)
-        (( t <= $(date +%s) )) && t=$(date -d "tomorrow ${REPORT_TIME:0:2}:${REPORT_TIME:2:2}" +%s)
-        echo "$t"
+    check_report() {    # $1 YYYYMMDD -> DAILY_REPORT_READY / DAILY_REPORT_WAIT line
+        { remote_env; cat <<EOF
+python3 '$REPORT_PY' --date '$1' --check --processed '$SUKAP_OUT_BASE' --raw-base '$SUKAP_RAW_BASE' \
+    --vthr '${VTHR:-1.6,2.4}' --out-dir '$REPORT_DIR' --slot-map '$SLOT_MAP' 2>/dev/null | tail -1
+EOF
+        } | sbash 2>&1 | grep -E '^DAILY_REPORT_(READY|WAIT)' | tail -1
     }
-    maybe_report() {    # daily alarm or "report" command; called between points too
+    maybe_report() {    # report of a finished day, or "report" / "rebuild" command; called between points too
         local d
         if [ -f "$REPORT_FILE" ]; then
             d=$(cat "$REPORT_FILE"); rm -f "$REPORT_FILE"
@@ -463,11 +475,30 @@ EOF
                 make_report "$d"
             fi
         fi
-        if (( NEXT_REPORT > 0 && $(date +%s) >= NEXT_REPORT )); then
-            make_report "$(date -d yesterday +%Y%m%d)"
-            NEXT_REPORT=$(next_report)
+        (( REPORT_ON )) || { ST_NEXT_REPORT="off"; return; }
+        if (( $(date +%s) >= NEXT_CHECK )); then
+            NEXT_CHECK=$(( $(date +%s) + REPORT_CHECK_MIN * 60 ))
+            local k r w=""
+            for (( k=REPORT_LOOKBACK; k>=1; k-- )); do
+                d=$(date -d "$k days ago" +%Y%m%d)
+                [ -n "${REPDONE[$d]}" ] && continue
+                [ -f "$STOP_FILE" ] && break
+                ST_STATE="daily report $d: analysis finished?"; write_status
+                r=$(check_report "$d")
+                if [[ "$r" == DAILY_REPORT_READY* ]]; then
+                    log "[REPORT]  $d: analysis of the day finished -> report"
+                    make_report "$d"; unset 'RWAITMSG[$d]'
+                elif [[ "$r" == DAILY_REPORT_WAIT* ]]; then
+                    r=${r#DAILY_REPORT_WAIT $d }
+                    [ "${RWAITMSG[$d]}" = "$r" ] || log "[REPORT]  $d waits: $r"      # log only a new reason
+                    RWAITMSG[$d]=$r; w+="${w:+;  }$d (${r:0:90})"
+                else
+                    log "[REPORT]  $d: cannot check on sukap (${r:-no answer}) – retry in $REPORT_CHECK_MIN min"
+                fi
+            done
+            ST_RWAIT=$w
         fi
-        (( NEXT_REPORT > 0 )) && ST_NEXT_REPORT=$(date -d "@$NEXT_REPORT" '+%m/%d %H:%M') || ST_NEXT_REPORT="off"
+        ST_NEXT_REPORT=$(date -d "@$NEXT_CHECK" '+%m/%d %H:%M')
     }
 
     # ---- step 8: fit4 analysis of the fixed-threshold ROOT files
@@ -670,8 +701,8 @@ EOS
     fi
     (( ${#PUBQ[@]} )) && publish_pending
 
-    NEXT_REPORT=$(next_report); maybe_report
-    log "[START]   watching $SUBMIT_LIST$( [ -n "$REPORT_TIME" ] && echo ", daily report at ${REPORT_TIME:0:2}:${REPORT_TIME:2:2}")"
+    log "[START]   watching $SUBMIT_LIST$( (( REPORT_ON )) && echo ", daily report as soon as a day is analysed (check every $REPORT_CHECK_MIN min)")"
+    maybe_report
     while [ ! -f "$STOP_FILE" ]; do
         local cstart; cstart=$(date +%s)
         cycle_once
@@ -716,7 +747,7 @@ AUS analysis started  (PID $WPID)
   fit4   : $( [ -n "$VTHR" ] && echo "Vthr ${VTHR} mV -> sukap:$SUKAP_OUT_BASE/scan_.../<PMT>/fit4/{charge,timing,summary}  (max $FIT4_PER_CYCLE points per cycle)" || echo off)
   cycle  : every $((INTERVAL/60)) min
   log    : $LOG_FILE
-  report : $( [ -n "$REPORT_TIME" ] && echo "every day at ${REPORT_TIME:0:2}:${REPORT_TIME:2:2} -> $REPORT_DIR, $WEB_BASE/daily_report" || echo off)
+  report : $( (( REPORT_ON )) && echo "as soon as a day is analysed (check every $REPORT_CHECK_MIN min) -> $REPORT_DIR, $WEB_BASE/daily_report" || echo off)
 Commands:  status | log | report [YYYYMMDD] | rebuild YYYYMMDD [YYYYMMDD] | quit | help
 EOF
 
