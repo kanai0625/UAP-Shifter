@@ -64,6 +64,8 @@ NSIGMA="${NSIGMA:-2.2}"             # PulseStart threshold [baseline sigma] (cha
 VCUT="${VCUT:-2.0}"                 # fixed PMT threshold [mV] for the timing file (0 = off)
 ELAPSE="${ELAPSE:-1:00:00}"
 VTHR="${VTHR-1.6,2.4}"              # fixed PMT thresholds [mV] of the fit4 job ("" = no such job)
+MAIN_JOBS=${MAIN_JOBS:-0}           # 1: also the old raw2root job (aus_raw2root.py, outputs/ + outputs_vcut) per point;
+                                    # 0 (default since 1201): fit4 jobs only (the old analysis is not used any more)
 VTHR_NEVENT="${VTHR_NEVENT:-0}"     # events of the fit4 job (0 = all)
 VTHR_ELAPSE="${VTHR_ELAPSE:-1:00:00}"
 MAX_ACTIVE=${MAX_ACTIVE:-100}       # hk queue limit for hkpd (all hkpd jobs are counted)
@@ -97,6 +99,7 @@ Usage:  $0 [-date YYYYMMDD] [-elec caendigi|hkelec] [-dry]
   -dry             make configs/job scripts on sukap but do not pjsub (runner --dry-run)
   status           print the status of the running submitter
 Env overrides: PROFILES NEVENT NSIGMA VCUT ELAPSE MAX_ACTIVE INTERVAL SETTLE  VTHR (1.6,2.4; "" = off) VTHR_NEVENT VTHR_ELAPSE
+               MAIN_JOBS=1 (also the old raw2root jobs; default 0 = fit4 jobs only)
 EOF
 }
 
@@ -180,7 +183,8 @@ log() { echo "[$(date '+%F %T')] $*" >> "$LOG_FILE"; }
     echo "Raw      : sukap:$RAW_DIR/scan_.../<PMT>"
     echo "Output   : sukap:$SUKAP_OUT_BASE/scan_.../<PMT>"
     echo "Profiles : $PROF_STR"
-    echo "Job      : runners/aus_raw2root.py  queue=$QUEUE  Nevent=$NEVENT  nsigma=$NSIGMA  vcut=${VCUT}mV  elapse=$ELAPSE  max=$MAX_ACTIVE$( [ $DRY = 1 ] && echo '  (DRY RUN)')"
+    (( MAIN_JOBS )) || echo "Job      : old raw2root jobs OFF (MAIN_JOBS=0) – fit4 jobs only"
+    (( MAIN_JOBS )) && echo "Job      : runners/aus_raw2root.py  queue=$QUEUE  Nevent=$NEVENT  nsigma=$NSIGMA  vcut=${VCUT}mV  elapse=$ELAPSE  max=$MAX_ACTIVE$( [ $DRY = 1 ] && echo '  (DRY RUN)')"
     echo "Job fit4 : $( [ -n "$VTHR" ] && echo "runners/aus_raw2root_vthr.py  Vthr=${VTHR} mV  Nevent=$VTHR_NEVENT (0 = all)  elapse=$VTHR_ELAPSE  -> $VSUBMIT_LIST" || echo off)"
     echo "------------------------------------------------------------"
 } > "$LOG_FILE"
@@ -309,7 +313,7 @@ EOF
             sig=${PSIG[$pk]}
             if [ -z "$sig" ]; then ST_WAITING=$(( ST_WAITING + 1 )); continue; fi
             local kinds=""
-            [ "${SUBMITTED[$key]}" != "$sig" ] && [ "${GIVEUP[$key]}" != "$sig" ] && kinds+=" main"
+            (( MAIN_JOBS )) && [ "${SUBMITTED[$key]}" != "$sig" ] && [ "${GIVEUP[$key]}" != "$sig" ] && kinds+=" main"
             [ -n "$VTHR" ] && [ "${VSUB[$key]}" != "$sig" ] && [ "${GIVEUP[$key#vthr]}" != "$sig" ] && kinds+=" vthr"
             [ -n "$kinds" ] || continue
             # finished = DAQ already wrote a later point of the same scan/PMT, or old enough
@@ -416,7 +420,7 @@ AUS job submitter started  (PID $WPID)
   raw    : sukap:$RAW_DIR/scan_.../<PMT>
   output : sukap:$SUKAP_OUT_BASE/scan_.../<PMT>
   profile: $PROF_STR
-  job    : runners/aus_raw2root.py  queue=$QUEUE  Nevent=$NEVENT  nsigma=$NSIGMA  vcut=${VCUT}mV  elapse=$ELAPSE  (max $MAX_ACTIVE active)
+  job    : $( (( MAIN_JOBS )) || echo "old raw2root jobs OFF (MAIN_JOBS=0)   ")runners/aus_raw2root.py  queue=$QUEUE  Nevent=$NEVENT  nsigma=$NSIGMA  vcut=${VCUT}mV  elapse=$ELAPSE  (max $MAX_ACTIVE active)
   fit4   : $( [ -n "$VTHR" ] && echo "runners/aus_raw2root_vthr.py  Vthr=${VTHR} mV  Nevent=$VTHR_NEVENT (0 = all)  elapse=$VTHR_ELAPSE" || echo off)
   cycle  : every $((INTERVAL/60)) min
   log    : $LOG_FILE
